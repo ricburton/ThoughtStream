@@ -1,8 +1,11 @@
 # ThoughtStream beta releases
 
 The direct beta uses Developer ID signing, Apple notarization and Sparkle 2.10.1.
-Public artifacts and the signed update feed live in `ricburton/thoughtstream-releases`;
-application source is published separately at `ricburton/ThoughtStream`. Private keys and credentials stay in the local Keychain.
+People download a notarized disk image, `ThoughtStream.dmg`, from the Releases page of
+`ricburton/ThoughtStream` (the user asked for this on 2026-11-27; the stable link is
+`releases/latest/download/ThoughtStream.dmg`). `ricburton/thoughtstream-releases` only hosts the
+signed update feed and the ZIP that installed copies update from. Its README is a fixed pointer.
+Do not delete or privatise that repository while installed builds still read their feed from it. Private keys and credentials stay in the local Keychain.
 
 ## One-time setup
 

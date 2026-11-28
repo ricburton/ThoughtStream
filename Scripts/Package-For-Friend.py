@@ -167,7 +167,7 @@ INSTALL
    Apple's instructions: https://support.apple.com/en-gb/102445
 
 FIRST CHAT
-1. Open ThoughtStream > Settings (Command-comma), then Connect ChatGPT.
+1. Open ThoughtStream > Settings (Command-comma) > Accounts, then connect Local Codex or enter your OpenAI API key.
 2. Sign in with your own account in the browser and return to ThoughtStream.
    You need an account with Codex access; no API key or developer tools are needed.
 3. Use New chat for a general conversation, or Open project to choose a folder.

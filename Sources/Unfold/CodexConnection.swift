@@ -6,9 +6,16 @@ final class CodexConnection {
     static var sessionAPIKey: String?
     enum AccountType: String { case chatGPT = "chatgpt", apiKey }
     nonisolated static let execAPIKeyVariable = "CODEX_API_KEY"
+    nonisolated static let apiKeyBaseURL = "https://api.openai.com/v1"
+    // Explicit OpenAI credentials must not follow a provider or proxy left in
+    // the user's CLI configuration. Local sign-in keeps that configuration.
+    nonisolated static let apiKeyArguments = [
+        "-c", "cli_auth_credentials_store=\"ephemeral\"",
+        "-c", "model_provider=\"openai\"",
+        "-c", "openai_base_url=\"https://api.openai.com/v1\""
+    ]
     private static let accountRead = "account/read"
     private static let accountLogin = "account/login/start"
-    private static let memoryOnlyStore = "cli_auth_credentials_store=\"ephemeral\""
     var onEvent: (([String: Any]) -> Void)?
     var onDisconnect: (() -> Void)?
     var onNetworkActivity: () -> Void = { ConnectivityMonitor.shared.recordNetworkActivity() }
@@ -72,11 +79,29 @@ final class CodexConnection {
 
     private func startChatGPTLogin() async throws -> URL {
         let result = try await request(Self.accountLogin, ["type": AccountType.chatGPT.rawValue])
-        guard let text = result["authUrl"] as? String, let url = URL(string: text),
-              url.scheme == "https", url.host == "auth.openai.com" else {
+        guard let text = result["authUrl"] as? String, let url = Self.chatGPTLoginURL(text) else {
             throw Self.error("Codex did not provide a ChatGPT sign-in URL.")
         }
         return url
+    }
+
+    nonisolated static func chatGPTLoginURL(_ text: String) -> URL? {
+        guard let url = URL(string: text), url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), ["auth.openai.com", "chatgpt.com"].contains(host),
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443 else { return nil }
+        return url
+    }
+
+    nonisolated static func environment(usingAPIKey: Bool, inheriting base: [String: String]) -> [String: String] {
+        var environment = base
+        environment.removeValue(forKey: "OPENAI_API_KEY")
+        environment.removeValue(forKey: execAPIKeyVariable)
+        if usingAPIKey {
+            environment["OPENAI_BASE_URL"] = apiKeyBaseURL
+            environment.removeValue(forKey: "OPENAI_ORGANIZATION")
+            environment.removeValue(forKey: "OPENAI_PROJECT")
+        }
+        return environment
     }
 
     func startWithKey(_ key: String, executable: URL, directory: URL) async throws {
@@ -98,14 +123,9 @@ final class CodexConnection {
         let task = Process()
         task.executableURL = executable
         task.currentDirectoryURL = directory
-        task.arguments = ephemeral
-            ? ["-c", Self.memoryOnlyStore, "app-server"]
-            : ["app-server"]
+        task.arguments = (ephemeral ? Self.apiKeyArguments : []) + ["app-server"]
         task.standardInput = input; task.standardOutput = output; task.standardError = errors
-        var environment = ProcessInfo.processInfo.environment
-        environment.removeValue(forKey: "OPENAI_API_KEY")
-        environment.removeValue(forKey: Self.execAPIKeyVariable)
-        task.environment = environment
+        task.environment = Self.environment(usingAPIKey: ephemeral, inheriting: ProcessInfo.processInfo.environment)
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }

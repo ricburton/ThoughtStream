@@ -83,7 +83,12 @@ final class Session {
         throw CodexConnection.error("Could not load availability for \(settings.displayName). Your message is saved; retry when connected.")
     }
     var onRequestResolved: ((String) -> Void)?
-    var canChangeAccount: Bool { !connecting && turn == nil && queueWorker == nil }
+    /// A disconnected turn may still be running in the persistent runtime.
+    /// Wait until reconnection establishes its state before changing credentials.
+    var canChangeAccount: Bool {
+        !connecting && turn == nil && !turnWasInterrupted && queueWorker == nil &&
+        !reconnectRequested && reconnectTask == nil
+    }
     private var connecting = false
     private struct PaneReference { weak var value: StreamPane? }
     private var panes: [PaneReference] = []
