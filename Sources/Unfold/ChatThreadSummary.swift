@@ -117,9 +117,12 @@ enum ChatThreadSummary {
                 defer { try? stdin.close(); try? stdout.close() }
                 let task = Process()
                 task.executableURL = executable; task.currentDirectoryURL = directory
-                task.arguments = arguments(provider: provider, model: model)
-                var environment = ProcessInfo.processInfo.environment
-                for key in ["OPENAI_API_KEY", CodexConnection.execAPIKeyVariable, ClaudeConnection.apiKeyVariable, "CLAUDECODE"] { environment.removeValue(forKey: key) }
+                let codexAPIKey = provider == .codex && apiKey != nil
+                task.arguments = (codexAPIKey ? CodexConnection.apiKeyArguments : []) + arguments(provider: provider, model: model)
+                var environment = CodexConnection.environment(usingAPIKey: codexAPIKey, inheriting: ProcessInfo.processInfo.environment)
+                for key in ["OPENAI_API_KEY", CodexConnection.execAPIKeyVariable, ClaudeConnection.apiKeyVariable, "CLAUDECODE"] {
+                    environment.removeValue(forKey: key)
+                }
                 if provider == .codex, let apiKey { environment[CodexConnection.execAPIKeyVariable] = apiKey }
                 task.environment = provider == .claude
                     ? ClaudeConnection.environment(for: apiKey, inheriting: environment)

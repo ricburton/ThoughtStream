@@ -12,7 +12,23 @@ final class CodexAPIKeyTests: XCTestCase {
         #!/usr/bin/python3
         import json, os, pathlib, sys, time
         root = pathlib.Path(__file__).parent
-        ephemeral = sys.argv[1:] == ["-c", 'cli_auth_credentials_store="ephemeral"', "app-server"]
+        options = {}
+        for index, arg in enumerate(sys.argv[1:-1], 1):
+            if arg == "-c":
+                name, value = sys.argv[index + 1].split("=", 1)
+                options[name] = value
+        ephemeral = options.get("cli_auth_credentials_store") == '"ephemeral"'
+        if ephemeral:
+            assert options["model_provider"] == '"openai"'
+            assert options["openai_base_url"] == '"https://api.openai.com/v1"'
+            assert os.environ["OPENAI_BASE_URL"] == "https://api.openai.com/v1"
+            assert "OPENAI_ORGANIZATION" not in os.environ and "OPENAI_PROJECT" not in os.environ
+        if "exec" in sys.argv:
+            assert ephemeral and "--ignore-user-config" in sys.argv and "--ephemeral" in sys.argv
+            assert os.environ["CODEX_API_KEY"] == "summary-fixture"
+            assert "OPENAI_API_KEY" not in os.environ
+            print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Account routing fixture"}}))
+            sys.exit(0)
         assert ephemeral or sys.argv[1:] == ["app-server"]
         assert "OPENAI_API_KEY" not in os.environ and "CODEX_API_KEY" not in os.environ
         account = None if ephemeral else "chatgpt"
@@ -46,6 +62,36 @@ final class CodexAPIKeyTests: XCTestCase {
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         try await test(directory, executable)
+    }
+
+    func testExplicitKeyOverridesRoutingButLocalSignInKeepsCustomConfiguration() {
+        let inherited = ["OPENAI_BASE_URL": "https://gateway.invalid/v1", "OPENAI_ORGANIZATION": "old-org",
+                         "OPENAI_PROJECT": "old-project", "OPENAI_API_KEY": "inherited-key", "CODEX_API_KEY": "inherited-key",
+                         "CODEX_HOME": "/custom/codex", "PATH": "/bin"]
+        let explicit = CodexConnection.environment(usingAPIKey: true, inheriting: inherited)
+        XCTAssertEqual(explicit, ["OPENAI_BASE_URL": "https://api.openai.com/v1", "CODEX_HOME": "/custom/codex", "PATH": "/bin"])
+        let local = CodexConnection.environment(usingAPIKey: false, inheriting: inherited)
+        XCTAssertEqual(local, inherited.filter { !["OPENAI_API_KEY", "CODEX_API_KEY"].contains($0.key) })
+    }
+
+    func testChatGPTLoginOnlyAcceptsOfficialHTTPSHosts() {
+        for value in ["https://auth.openai.com/authorize?state=fixture", "https://chatgpt.com/auth/authorize?state=fixture"] {
+            XCTAssertEqual(CodexConnection.chatGPTLoginURL(value)?.absoluteString, value)
+        }
+        for value in ["http://chatgpt.com/auth", "https://chatgpt.com.attacker.invalid/auth", "https://auth.openai.com.attacker.invalid/auth",
+                      "https://user@chatgpt.com/auth", "https://chatgpt.com:8443/auth", "https://attacker.invalid/auth"] {
+            XCTAssertNil(CodexConnection.chatGPTLoginURL(value), value)
+        }
+    }
+
+    @MainActor
+    func testSummaryUsesExplicitKeyAndOfficialRouting() async throws {
+        try await withRuntime { _, executable in
+            let input = ChatThreadSummary.Input(transcript: "Latest user request: Name a test", fingerprint: "fixture")
+            let title = try await ChatThreadSummary.generate(input: input, provider: .codex, model: "test-model",
+                                                              executable: executable, apiKey: "summary-fixture")
+            XCTAssertEqual(title, "Account routing fixture")
+        }
     }
 
     @MainActor
