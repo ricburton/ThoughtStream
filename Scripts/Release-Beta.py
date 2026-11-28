@@ -22,6 +22,11 @@ SPARKLE_VERSION = "2.10.1"
 SPARKLE_SHA256 = "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27"
 KEY_ACCOUNT = "ThoughtStream"
 REPOSITORY = "ricburton/thoughtstream-releases"
+# People download the disk image from the main repository's Releases page.
+# REPOSITORY above only hosts the signed update feed and the ZIP that installed
+# copies update from; its README is a fixed pointer and is not rewritten here.
+DOWNLOAD_REPOSITORY = "ricburton/ThoughtStream"
+DMG_NAME = "ThoughtStream.dmg"
 NOTARYTOOL = [os.environ["THOUGHTSTREAM_NOTARYTOOL"]] if os.environ.get("THOUGHTSTREAM_NOTARYTOOL") else ["xcrun", "notarytool"]
 
 
@@ -128,6 +133,39 @@ def notarize(app, profile, work):
     return receipt
 
 
+def make_dmg(app, identity, profile, work):
+    """Signed, notarized and stapled disk image: the download people install from.
+
+    It is kept out of the appcast output folder so generate_appcast only ever
+    sees the app ZIP that Sparkle updates from.
+    """
+    staging = work / "Disk-Image"
+    if staging.exists():
+        run("rm", "-rf", staging)
+    staging.mkdir()
+    run("ditto", app, staging / app.name)
+    os.symlink("/Applications", staging / "Applications")
+    dmg = work / DMG_NAME
+    run("hdiutil", "create", "-volname", "ThoughtStream Beta", "-srcfolder", staging,
+        "-format", "UDZO", "-fs", "HFS+", "-ov", "-quiet", dmg)
+    run("codesign", "--force", "--sign", identity, "--timestamp", dmg)
+    result = subprocess.run([*NOTARYTOOL, "submit", str(dmg), "--keychain-profile", profile,
+                             "--wait", "--no-progress", "--output-format", "json"], capture_output=True, text=True)
+    (work / "dmg-notarization-result.json").write_text(result.stdout)
+    if result.stderr:
+        (work / "dmg-notarization-stderr.log").write_text(result.stderr)
+    try:
+        receipt = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise SystemExit(f"Disk image notarization produced no receipt. Check Apple submission status before retrying: {work}")
+    if result.returncode or receipt.get("status") != "Accepted":
+        raise SystemExit(f"Disk image notarization not accepted: {receipt}. Logs: {work}")
+    run("xcrun", "stapler", "staple", dmg)
+    run("xcrun", "stapler", "validate", dmg)
+    run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", dmg)
+    return dmg
+
+
 def existing_feed():
     result = subprocess.run(["gh", "api", f"repos/{REPOSITORY}/contents/appcast.xml"], capture_output=True, text=True)
     if result.returncode:
@@ -140,21 +178,23 @@ def existing_feed():
     return base64.b64decode(data["content"]), data["sha"]
 
 
-def publish(output, archive, appcast, tag, version, build, previous_sha, tools):
+def publish(output, archive, appcast, tag, version, build, previous_sha, tools, dmg):
     notes = output / "release-notes.md"
     notes.write_text(f"""ThoughtStream {version} beta (build {build})
 
+ThoughtStream is a native Mac workspace for coding agents. Open a project folder and follow commands, edits, and replies in one feed. Keep several chats open side by side while you work.
+
 For Apple Silicon Macs running macOS 14 or later.
 
-1. Download `{archive.name}` and unzip it.
-2. Move **ThoughtStream.app** to **Applications**, then open it.
-3. Open **ThoughtStream → Settings → Connect ChatGPT** and sign in with your own account.
+1. [Download {dmg.name}](https://github.com/{DOWNLOAD_REPOSITORY}/releases/download/{tag}/{dmg.name}) and open it.
+2. Drag **ThoughtStream Beta** to **Applications**, then open it.
+3. Open **ThoughtStream → Settings → Accounts** and connect local Codex or Claude, or enter your provider API key.
 
 This beta is Developer ID signed and notarized by Apple. It includes Codex and the offline tools.
 Updates are available through **ThoughtStream → Check for Updates…** and always require approval.
 Previous personal builds need this one manual installation to enable future in-app updates.
 
-Report problems at https://github.com/{REPOSITORY}/issues. Avoid including private conversations or credentials.
+Report problems at https://github.com/{DOWNLOAD_REPOSITORY}/issues. Avoid including private conversations or credentials.
 """)
     run("gh", "release", "create", tag, archive, output / "SHA256SUMS.txt", output / "build-manifest.json",
         "--repo", REPOSITORY, "--draft", "--prerelease", "--title", f"ThoughtStream {version} Beta ({build})",
@@ -174,28 +214,23 @@ Report problems at https://github.com/{REPOSITORY}/issues. Avoid including priva
     save(request, update)
     run("gh", "api", "--method", "PUT", f"repos/{REPOSITORY}/contents/appcast.xml", "--input", request,
         "--jq", ".commit.html_url")
-    readme = f"""# ThoughtStream Beta
+    # The download people use: only the disk image, on the main repository,
+    # marked latest so releases/latest/download/ThoughtStream.dmg always works.
+    download_notes = output / "download-notes.md"
+    download_notes.write_text(f"""**[Download ThoughtStream for Mac](https://github.com/{DOWNLOAD_REPOSITORY}/releases/download/{tag}/{dmg.name})**
 
-[Download ThoughtStream {version} Beta ({build})](https://github.com/{REPOSITORY}/releases/download/{tag}/{archive.name})
+Open the disk image, drag **ThoughtStream Beta** to **Applications**, then open it.
 
-For Apple Silicon Macs running macOS 14 or later. This release is Developer ID signed and notarized by Apple.
+This build adds local sign-in and session-only API keys for Codex and Claude, with protected account switching and desktop CLI discovery.
 
-Unzip the download, move **ThoughtStream.app** to **Applications**, then open it.
-Connect your own ChatGPT account in **ThoughtStream → Settings → Connect ChatGPT**.
-Codex and offline tools are included; Claude Code is an optional separate installation.
-
-Future betas arrive through **ThoughtStream → Check for Updates…**. Installation requires your approval and an update restart waits for active work to finish.
-
-[Release notes](https://github.com/{REPOSITORY}/releases/tag/{tag}) · [Report a problem](https://github.com/{REPOSITORY}/issues)
-
-This repository hosts downloads and the signed update feed. [Application source](https://github.com/ricburton/ThoughtStream) is maintained separately. When reporting problems, omit credentials and private conversations.
-"""
-    readme_sha = capture("gh", "api", f"repos/{REPOSITORY}/contents/README.md", "--jq", ".sha")
-    readme_request = output / "readme-publish-request.json"
-    save(readme_request, {"message": f"Link ThoughtStream {version} beta ({build}) download", "sha": readme_sha,
-                          "content": base64.b64encode(readme.encode()).decode(), "branch": "main"})
-    run("gh", "api", "--method", "PUT", f"repos/{REPOSITORY}/contents/README.md", "--input", readme_request,
-        "--jq", ".commit.html_url")
+For Apple Silicon Macs running macOS 14 or later. Signed and notarized by Apple. Later betas arrive through **ThoughtStream → Check for Updates…** and always ask before installing.
+""")
+    run("gh", "release", "create", tag, dmg, "--repo", DOWNLOAD_REPOSITORY, "--latest",
+        "--title", f"ThoughtStream {version} Beta ({build})", "--notes-file", download_notes)
+    public_dmg = verification / dmg.name
+    download(f"https://github.com/{DOWNLOAD_REPOSITORY}/releases/latest/download/{dmg.name}", public_dmg)
+    if digest(public_dmg) != digest(dmg):
+        raise SystemExit("Public disk image checksum mismatch")
     # Check the unauthenticated download paths used by beta testers and Sparkle.
     public_archive = verification / ("Public-" + archive.name)
     download(f"https://github.com/{REPOSITORY}/releases/download/{tag}/{archive.name}", public_archive)
@@ -206,7 +241,7 @@ This repository hosts downloads and the signed update feed. [Application source]
     run(tools / "sign_update", "--account", KEY_ACCOUNT, "--verify", public_feed)
     if public_feed.read_bytes() != appcast.read_bytes():
         raise SystemExit("Published feed differs from the signed local feed")
-    return f"https://github.com/{REPOSITORY}/releases/tag/{tag}"
+    return f"https://github.com/{DOWNLOAD_REPOSITORY}/releases/tag/{tag}"
 
 
 def main():
@@ -222,12 +257,16 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     print(f"Release work directory (retained): {work}", flush=True)
     prepared = work / "Prepared"
-    app = prepared / "ThoughtStream Install/ThoughtStream.app"
+    app = prepared / "ThoughtStream Install/ThoughtStream Beta.app"
     if not (work / "prepared.json").exists():
         if prepared.exists():
             raise SystemExit(f"Incomplete preparation at {prepared}; retain it for diagnosis and use a new --work-dir")
         run("python3", ROOT / "Scripts/Package-For-Friend.py", "--work-dir", work / "Build", "--output-dir", prepared, "--no-archive")
         save(work / "prepared.json", {"app": str(app), "created_utc": stamp})
+    # Resume packages assembled before the beta bundle was renamed.
+    legacy_app = app.with_name("ThoughtStream.app")
+    if not app.exists() and legacy_app.exists():
+        legacy_app.rename(app)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     version, build = info["CFBundleShortVersionString"], info["CFBundleVersion"]
     if args.prepare_only:
@@ -258,10 +297,11 @@ def main():
     with zipfile.ZipFile(archive) as stream:
         if stream.testzip() is not None:
             raise SystemExit("Archive integrity check failed")
-    (output / "SHA256SUMS.txt").write_text(f"{digest(archive)}  {archive.name}\n")
+    dmg = make_dmg(app, matches[0], args.notary_profile, work)
+    (output / "SHA256SUMS.txt").write_text(f"{digest(archive)}  {archive.name}\n{digest(dmg)}  {dmg.name}\n")
     manifest = json.loads((prepared / "build-manifest.json").read_text())
     manifest.update({"notarized": True, "notarization": receipt, "binary_sha256": digest(app / "Contents/MacOS/ThoughtStream"),
-                     "archive_sha256": digest(archive), "sparkle_version": SPARKLE_VERSION, "signing_identity": matches[0]})
+                     "archive_sha256": digest(archive), "dmg_sha256": digest(dmg), "sparkle_version": SPARKLE_VERSION, "signing_identity": matches[0]})
     save(output / "build-manifest.json", manifest)
     tag = f"v{version}-b{build}"
     previous, previous_sha = existing_feed()
@@ -280,7 +320,7 @@ def main():
     enclosure = item.find("enclosure")
     run(tools / "sign_update", "--account", KEY_ACCOUNT, "--verify", archive,
         enclosure.attrib["{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"])
-    release_url = publish(output, archive, appcast, tag, version, build, previous_sha, tools) if args.publish else None
+    release_url = publish(output, archive, appcast, tag, version, build, previous_sha, tools, dmg) if args.publish else None
     save(work / "release-result.json", {"output": str(output), "archive": str(archive), "release_url": release_url,
                                        "notarized": True, "app_launched": False})
     print(f"\nRelease ready: {archive}\nPublished: {release_url or 'No; pass --publish when ready'}", flush=True)
