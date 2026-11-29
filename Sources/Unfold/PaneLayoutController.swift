@@ -123,6 +123,13 @@ final class PaneLayoutController: NSViewController {
     private let resized: () -> Void
     private var arranging = false
     private var lastSize = NSSize.zero
+    /// A pane's column joins its host when the host first comes on screen. A
+    /// project with dozens of panes then lays out only the few being looked at.
+    private(set) var isMounted = false
+    /// Root only: nothing is left to mount, so scrolling need not look again.
+    private var everyPaneMounted = false
+    /// Root only: hold columns back while a caller is still positioning the tree.
+    var mountsVisiblePanes = true
     /// Completed arrangements let a canvas growth request detect that its
     /// callback already laid out the tree, without repeating the same work.
     private(set) var layoutRevision: UInt64 = 0
@@ -159,7 +166,6 @@ final class PaneLayoutController: NSViewController {
             host.onLayout = { [weak self] in self?.resizeIfNeeded() }
             column.view.translatesAutoresizingMaskIntoConstraints = true
             column.view.autoresizingMask = []
-            host.addSubview(column.view, positioned: .below, relativeTo: nil)
         case .split(let vertical, let value, let first, let second):
             buildSplit(vertical: vertical, fraction: value)
             for child in [first, second] {
@@ -236,7 +242,39 @@ final class PaneLayoutController: NSViewController {
         node.layoutParent = parent
         parent.branches[index] = node
         container.insertSplitViewItem(NSSplitViewItem(viewController: node), at: index)
+        everyPaneMounted = false
         equalizeWeights()
+        return true
+    }
+
+    /// Put a pane's column in its host now, wherever the host is.
+    func mountPane(_ id: UUID) {
+        guard let pane = root.leaf(id), pane.mount() else { return }
+        pane.view.layoutSubtreeIfNeeded()
+    }
+
+    /// Give every pane whose host is on screen its column. Returns whether any joined.
+    @discardableResult
+    func mountVisiblePanes() -> Bool {
+        let owner = root
+        guard owner.mountsVisiblePanes, !owner.everyPaneMounted else { return false }
+        var mounted = false, waiting = false
+        func visit(_ node: PaneLayoutController) {
+            guard node.split == nil else { node.branches.forEach(visit); return }
+            if node.isMounted || !(node.children.first is ChatColumn) { return }
+            // Without a clipping ancestor every sized host counts as visible.
+            if !node.view.visibleRect.isEmpty { mounted = node.mount() || mounted } else { waiting = true }
+        }
+        visit(owner)
+        owner.everyPaneMounted = !waiting
+        return mounted
+    }
+
+    private func mount() -> Bool {
+        guard split == nil, !isMounted, let column = children.first as? ChatColumn else { return false }
+        isMounted = true
+        view.addSubview(column.view, positioned: .below, relativeTo: nil)
+        fitPaneContents()
         return true
     }
 
@@ -346,6 +384,7 @@ final class PaneLayoutController: NSViewController {
         // The last nested divider may leave its first host waiting for a
         // frame update. Flush host geometry before applying column frames.
         owner.view.layoutSubtreeIfNeeded()
+        owner.mountVisiblePanes()
         owner.fitPaneContents()
         owner.view.layoutSubtreeIfNeeded()
         owner.lastSize = owner.view.bounds.size

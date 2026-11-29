@@ -145,4 +145,81 @@ final class ConversationVisibilityTests: XCTestCase {
         XCTAssertEqual(titles(), ["Second conversation", "First conversation"])
         XCTAssertEqual(live.selectedRow, 1)
     }
+
+    @MainActor
+    func testRestoredSessionsHideSystemTemporaryAndEphemeralScratchProjects() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("restore-visibility-" + UUID().uuidString)
+        let sessionsRoot = root.appendingPathComponent("Sessions", isDirectory: true)
+        let existingTempProject = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let existingTmpEmpty = URL(fileURLWithPath: "/tmp/thoughtstream-empty-" + UUID().uuidString, isDirectory: true)
+        let existingTmpStarted = URL(fileURLWithPath: "/tmp/thoughtstream-live-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionsRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: existingTempProject, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: existingTmpEmpty, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: existingTmpStarted, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: existingTmpEmpty)
+            try? FileManager.default.removeItem(at: existingTmpStarted)
+        }
+
+        let realProject = Session(project: URL(fileURLWithPath: "/Users/example/Projects/HomeCam"), title: "Real chat", thread: "real-1", storageRoot: sessionsRoot)
+        let movedRealProject = Session(project: URL(fileURLWithPath: "/Users/example/Projects/ArchivedApp"), title: "Moved chat", thread: "real-2", storageRoot: sessionsRoot)
+        let varFoldersEmpty = Session(project: URL(fileURLWithPath: "/var/folders/v_/4_6f4d8s2fd4spqp242f476r0000gn/T/\(UUID().uuidString)"), title: "New chat", storageRoot: sessionsRoot)
+        let systemTempStarted = Session(project: existingTempProject, title: "Recovered chat", thread: "new", storageRoot: sessionsRoot, needsHistory: true)
+        let deletedTmp = Session(project: URL(fileURLWithPath: "/private/tmp/thoughtstream-deleted-\(UUID().uuidString)"), title: "Deleted preview", thread: "tmp-dead", storageRoot: sessionsRoot)
+        let liveTmpEmpty = Session(project: existingTmpEmpty, title: "New chat", storageRoot: sessionsRoot)
+        let liveTmpStarted = Session(project: existingTmpStarted, title: "Live scratch", thread: "tmp-live", storageRoot: sessionsRoot)
+
+        let created = [realProject, movedRealProject, varFoldersEmpty, systemTempStarted, deletedTmp, liveTmpEmpty, liveTmpStarted]
+        for session in created { session.stop() }
+
+        let restored = Session.restored(from: sessionsRoot)
+        defer { for session in restored { session.stop() } }
+        let restoredIDs = Set(restored.map(\.id))
+
+        XCTAssertTrue(restoredIDs.contains(realProject.id))
+        XCTAssertTrue(restoredIDs.contains(movedRealProject.id))
+        XCTAssertTrue(restoredIDs.contains(liveTmpStarted.id))
+        XCTAssertFalse(restoredIDs.contains(varFoldersEmpty.id))
+        XCTAssertFalse(restoredIDs.contains(systemTempStarted.id))
+        XCTAssertFalse(restoredIDs.contains(deletedTmp.id))
+        XCTAssertFalse(restoredIDs.contains(liveTmpEmpty.id))
+    }
+
+    @MainActor
+    func testStartupPrefersStartedProjectAndIsolatesNewSessionStorage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = WorkspaceStateStore(url: root.appendingPathComponent("workspace.json"))
+        let emptyProject = root.appendingPathComponent("EmptyUUID", isDirectory: true)
+        let activeProject = root.appendingPathComponent("HomeCam", isDirectory: true)
+        let draft = Session(project: emptyProject, storageRoot: root)
+        let started = Session(project: activeProject, title: "Camera check", storageRoot: root)
+        started.report(.user, "Check the front door feed")
+
+        // Place the unstarted draft first to ensure startup still prefers the started project.
+        let workspace = WorkspaceWindow(restoredSessions: [draft, started], stateStore: store)
+        defer { workspace.stopAll(); workspace.window?.close(); try? FileManager.default.removeItem(at: root) }
+
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func columns(_ controller: NSViewController) -> [ChatColumn] {
+            if let column = controller as? ChatColumn { return [column] }
+            return controller.children.flatMap(columns)
+        }
+        let content = try XCTUnwrap(workspace.window?.contentView)
+        let projects = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityLabel() == "Projects" })
+        let projectNames = (0..<projects.numberOfRows).compactMap {
+            (workspace.tableView(projects, viewFor: nil, row: $0) as? SidebarProjectCell)?.textField?.stringValue
+        }
+        XCTAssertEqual(projectNames, ["HomeCam"])
+
+        workspace.newChat(nil)
+        workspace.splitStream(nil)
+        let created = columns(try XCTUnwrap(workspace.window?.contentViewController)).compactMap(\.session).filter { $0.id != started.id }
+        XCTAssertFalse(created.isEmpty)
+        for session in created {
+            XCTAssertEqual(session.storageRoot.standardizedFileURL, root.standardizedFileURL)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: Session.base.appendingPathComponent(session.id.uuidString).path))
+        }
+    }
 }

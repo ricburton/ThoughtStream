@@ -13,7 +13,10 @@ final class OverviewHierarchyTests: XCTestCase {
             let cell = FeedOverviewCell(entry: entry)
             XCTAssertEqual(cell.accessibilityLabel(), kind)
             XCTAssertEqual(cell.toolTip, "\(kind)\nSpecific content stays visible.")
-            XCTAssertTrue(try XCTUnwrap(cell.subviews.first { $0 is FeedTypeBadge }).isHidden)
+            let visibleLabels = cell.subviews.compactMap { $0 as? NSTextField }
+                .filter { !$0.isHiddenOrHasHiddenAncestor }
+            XCTAssertEqual(visibleLabels.filter { $0.stringValue == kind }.count, 1,
+                           "A repeated title/category appears only once")
             entry.title = "\(kind) about this task"
             XCTAssertTrue(entry.showsOverviewBadge, "Shared words are not duplicate labels")
             XCTAssertFalse(cell.update(entry), "Adding a distinct badge requires updated layout")
@@ -43,7 +46,6 @@ final class OverviewHierarchyTests: XCTestCase {
             let readback = try XCTUnwrap(FeedHighlightIndex.entries(for: StreamRecord(kind: "Output", text: source, language: language), at: 3).first)
             XCTAssertEqual(created.prominence, .created)
             XCTAssertEqual(readback.prominence, .activity)
-            XCTAssertGreaterThan(created.overviewHeight, readback.overviewHeight)
         }
     }
 
@@ -56,7 +58,6 @@ final class OverviewHierarchyTests: XCTestCase {
         XCTAssertEqual(error.prominence, .error)
         let command = FeedHighlight(record: 2, kind: "Command", title: "Run tests", summary: "Failed", command: CommandActivity(state: .failed, startedAt: Date(), exitCode: 1))
         XCTAssertEqual(command.prominence, .error)
-        XCTAssertGreaterThan(error.overviewHeight, FeedHighlight(record: 2, kind: "Tool", title: "Read", summary: "File").overviewHeight)
     }
 
     @MainActor
@@ -72,7 +73,6 @@ final class OverviewHierarchyTests: XCTestCase {
         navigator.layoutSubtreeIfNeeded()
         let table = try XCTUnwrap(navigator.subviews.compactMap { $0 as? NSScrollView }.first?.documentView as? NSTableView)
         XCTAssertEqual(table.numberOfRows, entries.count)
-        XCTAssertGreaterThan(table.rect(ofRow: 1).height, table.rect(ofRow: 0).height)
         var jumped: String?
         navigator.onJump = { jumped = $0.id }
         table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -87,6 +87,39 @@ final class OverviewHierarchyTests: XCTestCase {
     }
 
     @MainActor
+    func testReflowKeepsTheUpdatedCellAndReadingPosition() throws {
+        var entries = (0..<12).map {
+            FeedHighlight(record: $0, kind: "Reasoning", title: "Reasoning", summary: "Check the smallest change against the existing tests.")
+        }
+        entries[0].summary = "Check tests."
+        let navigator = FeedHighlightsView(frame: NSRect(x: 0, y: 0, width: 350, height: 240))
+        let window = NSWindow(contentRect: navigator.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = navigator
+        defer { window.close() }
+        navigator.setFollowingLatest(false)
+        navigator.layoutSubtreeIfNeeded()
+        navigator.update(entries)
+        let scroll = try XCTUnwrap(navigator.subviews.compactMap { $0 as? NSScrollView }.first)
+        let table = try XCTUnwrap(scroll.documentView as? NSTableView)
+        let cell = try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+        let originalHeight = table.rect(ofRow: 0).height
+        entries[0].summary = entries[1].summary
+        navigator.update(entries)
+        XCTAssertTrue(cell === table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+        XCTAssertGreaterThan(table.rect(ofRow: 0).height, originalHeight)
+
+        let anchor = 3
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: anchor).minY + 5))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        window.setContentSize(NSSize(width: 156, height: 240))
+        navigator.layoutSubtreeIfNeeded()
+        let origin = scroll.contentView.bounds.origin
+        XCTAssertEqual(table.row(at: NSPoint(x: 1, y: origin.y)), anchor)
+        XCTAssertEqual(origin.y - table.rect(ofRow: anchor).minY, 5, accuracy: 1)
+    }
+
+    @MainActor
     func testScrollMaskDoesNotCutSelectionOutlineCorners() throws {
         let navigator = FeedHighlightsView(frame: NSRect(x: 0, y: 0, width: 210, height: 600))
         let clip = try XCTUnwrap(navigator.subviews.compactMap { $0 as? NSScrollView }.first?.contentView)
@@ -98,32 +131,50 @@ final class OverviewHierarchyTests: XCTestCase {
 
     @MainActor
     func testHierarchyRendersAtNarrowWidthInBothAppearances() throws {
-        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            let height = fixture().reduce(CGFloat(0)) { $0 + $1.overviewHeight + 4 }
-            let root = OverviewPreviewBackground(frame: NSRect(x: 0, y: 0, width: 210, height: height))
-            let window = NSWindow(contentRect: root.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.contentView = root
-            root.appearance = NSAppearance(named: appearance)
-            defer { window.close() }
-            var y: CGFloat = 0
-            for entry in fixture().reversed() {
-                let cell = FeedOverviewCell(entry: entry)
-                cell.frame = NSRect(x: 0, y: y, width: 210, height: entry.overviewHeight)
-                root.addSubview(cell)
-                y += entry.overviewHeight + 4
-            }
-            root.layoutSubtreeIfNeeded()
-            for cell in root.subviews {
-                for label in cell.subviews.compactMap({ $0 as? NSTextField }).filter({ !$0.stringValue.isEmpty }) {
-                    XCTAssertTrue(cell.bounds.insetBy(dx: -1, dy: -1).contains(label.frame), "Clipped label: \(label.stringValue)")
+        let entries = screenshotFixture()
+        for width: CGFloat in [108, 156, 210, 320] {
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                let height = entries.reduce(CGFloat(80)) { $0 + FeedOverviewCell.height(for: $1, width: width) + 8 }
+                let root = OverviewPreviewBackground(frame: NSRect(x: 0, y: 0, width: width + 2 * PaneSpacing.textInset, height: height))
+                let window = NSWindow(contentRect: root.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = root
+                root.appearance = NSAppearance(named: appearance)
+                defer { window.close() }
+                let navigator = FeedHighlightsView(frame: root.bounds)
+                navigator.autoresizingMask = [.width, .height]
+                root.addSubview(navigator)
+                root.layoutSubtreeIfNeeded()
+                navigator.setFollowingLatest(false)
+                navigator.update(entries)
+                navigator.markFocused(try XCTUnwrap(entries.last))
+                root.layoutSubtreeIfNeeded()
+                let table = try XCTUnwrap(navigator.subviews.compactMap { $0 as? NSScrollView }.first?.documentView as? NSTableView)
+                XCTAssertEqual(table.numberOfRows, entries.count)
+                XCTAssertEqual(table.selectedRow, entries.count - 1)
+                for row in entries.indices {
+                    let cell = try XCTUnwrap(table.view(atColumn: 0, row: row, makeIfNecessary: true) as? FeedOverviewCell)
+                    cell.layoutSubtreeIfNeeded()
+                    XCTAssertEqual(cell.bounds.width, width, accuracy: 1)
+                    for label in cell.subviews.compactMap({ $0 as? NSTextField }).filter({ !$0.isHiddenOrHasHiddenAncestor && !$0.stringValue.isEmpty }) {
+                        XCTAssertTrue(cell.bounds.insetBy(dx: -1, dy: -1).contains(label.frame),
+                                      "Clipped label at \(width) pt: \(label.stringValue), \(label.frame)")
+                    }
                 }
+                let image = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+                root.cacheDisplay(in: root.bounds, to: image)
+                let data = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                try data.write(to: URL(fileURLWithPath: "/tmp/thoughtstream-overview-\(Int(width))-\(appearance.rawValue).png"))
             }
-            let image = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-            root.cacheDisplay(in: root.bounds, to: image)
-            let data = try XCTUnwrap(image.representation(using: .png, properties: [:]))
-            try data.write(to: URL(fileURLWithPath: "/tmp/thoughtstream-overview-\(appearance.rawValue).png"))
         }
+    }
+
+    private func screenshotFixture() -> [FeedHighlight] {
+        [FeedHighlight(record: 0, kind: "Output", title: "Command output", summary: "README.md | 22", contentOrigin: .output),
+         FeedHighlight(record: 1, kind: "Reasoning", title: "Reasoning", summary: "Structuring CLI test cases"),
+         FeedHighlight(record: 2, kind: "Reasoning", title: "Reasoning", summary: "Adding CLI test helper"),
+         FeedHighlight(record: 3, kind: "Changes", title: "test_inkling_cli.py", summary: "85 added · 0 removed\nAdded: stack.enter_context(mock.patch.object(cli, 'input'))", freshCode: true),
+         FeedHighlight(record: 4, kind: "Changes", title: "test_inkling_cli.py", summary: "85 added · 0 removed\nAdded: stack.enter_context(mock.patch.object(cli, 'input'))", freshCode: true)]
     }
 
     private func fixture() -> [FeedHighlight] {

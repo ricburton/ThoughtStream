@@ -2,13 +2,14 @@ import AppKit
 
 /// Identity follows the conversation's provider, never the focused model picker.
 enum ModelBrand: String, CaseIterable {
-    case openAI, anthropic, gemini, local
+    case openAI, anthropic, gemini, grok, local
 
     init(provider: AgentProvider) {
         switch provider {
         case .codex: self = .openAI
         case .claude: self = .anthropic
         case .gemini: self = .gemini
+        case .grok: self = .grok
         case .local: self = .local
         }
     }
@@ -18,6 +19,7 @@ enum ModelBrand: String, CaseIterable {
         case .openAI: return "OpenAI"
         case .anthropic: return "Anthropic"
         case .gemini: return "Google Gemini"
+        case .grok: return "Grok"
         case .local: return "Local model"
         }
     }
@@ -37,6 +39,7 @@ enum ModelBrand: String, CaseIterable {
                 result[brand] = image
             }
         }
+        result[.grok] = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Grok")
         result[.local] = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: "Local model")
         return result
     }()

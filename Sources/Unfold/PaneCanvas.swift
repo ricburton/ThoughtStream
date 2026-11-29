@@ -151,7 +151,7 @@ final class PaneCanvasController: NSViewController {
     }
 
     func captureClosingPanes(_ columns: [ChatColumn]) -> PaneCloseTransition? {
-        let captured = PaneCloseTransition.capture(columns.map { ($0.columnID, $0.view) },
+        let captured = PaneCloseTransition.capture(columns.filter(\.isMounted).map { ($0.columnID, $0.view) },
                                                    in: view, continuing: closeTransition)
         cancelCloseTransition()
         document.layer?.removeAnimation(forKey: "paneTopology")
@@ -161,6 +161,7 @@ final class PaneCanvasController: NSViewController {
     func animateClosingPane(_ id: UUID, captured: PaneCloseTransition?, remaining: [ChatColumn]) {
         guard let captured else { return }
         document.layer?.removeAnimation(forKey: "paneTopology")
+        let remaining = remaining.filter(\.isMounted)
         let destinations = Dictionary(uniqueKeysWithValues: remaining.map {
             ($0.columnID, view.convert($0.view.bounds, from: $0.view))
         })
@@ -317,7 +318,17 @@ final class PaneCanvasController: NSViewController {
 
     // MARK: Overflow affordances
 
+    /// Columns join the tree as their panes scroll into view.
+    func mountVisiblePanes() {
+        guard let layout, layout.mountVisiblePanes() else { return }
+        layout.view.layoutSubtreeIfNeeded()
+    }
+
+    /// Move the pane area without animation, as when returning to a project.
+    func scroll(to origin: NSPoint) { scrollTo(origin, animated: false) }
+
     private func refreshOverflow() {
+        mountVisiblePanes()
         onHorizontalScroll?(layout == nil ? 0 : max(0, scroll.documentVisibleRect.minX))
         guard let layout else { edges.values.forEach { $0.isHidden = true }; return }
         let visible = scroll.documentVisibleRect

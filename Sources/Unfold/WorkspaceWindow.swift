@@ -31,10 +31,13 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private var closedTabs: [UUID] = []
     private var streamStates: [UUID: StreamViewState] = [:]
     private let stateStore: WorkspaceStateStore
+    private let sessionStorageRoot: URL?
     private var pendingStateSave: DispatchWorkItem?
     private var restoringWorkspace = true
     private var projectSelection: String?
     private var projectStates: [String: ProjectViewState] = [:]
+    /// Hidden with their chats until the folder is opened again. Nothing is deleted.
+    private var removedProjects: Set<String> = []
     private var projectHistory: ProjectHistory?
     private let historyEnabled: Bool
     private var historySearches: [String: Task<Void, Never>] = [:]
@@ -42,8 +45,24 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private var projectHistoryErrors: [String: String] = [:]
     private var projectRows: [ProjectHistoryRow] = []
     private var historyLoads: [UUID: Task<Void, Never>] = [:]
+    /// When each chat last took in its provider's copy. A chat shown again
+    /// moments later, as when moving between projects, is not fetched again.
+    private var historySyncs: [UUID: Date] = [:]
+    private static let historySyncInterval: TimeInterval = 120
     private var hasDeferredTranscripts = false
     private var transcriptUpdateScheduled = false
+    /// A project's panes, kept whole while another project is on screen, so
+    /// returning to it does not build and lay out every pane again.
+    private struct ParkedPanes {
+        let layout: PaneLayout
+        let columns: [UUID: ChatColumn]
+        let controller: PaneLayoutController
+        let origin: NSPoint
+    }
+    private var parkedPanes: [String: ParkedPanes] = [:]
+    /// Least recently shown first.
+    private var parkedOrder: [String] = []
+    private static let parkedProjectLimit = 3
     private var stopped = false
     private var switchingProject = false
     private var activeColumnID: UUID? { didSet { refreshPaneFocus() } }
@@ -95,6 +114,10 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private var models: [[String: Any]] = []
     private var protocolWindow: NSWindow?
     private var settingsController: SettingsWindowController?
+    /// Injectable so opening a saved conversation can be tested without
+    /// launching another app or changing the active session.
+    var chatGPTOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    var chatGPTOpenFailurePresenter: ((NSAlert) -> Void)?
     private var sampleTimer: Timer?
     private var samplePane: StreamPane?
     private struct PendingInput {
@@ -110,14 +133,18 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private var session: Session? { selected.flatMap { sessions.indices.contains($0) ? sessions[$0] : nil } }
 
     init(restoredSessions: [Session]? = nil, stateStore: WorkspaceStateStore? = nil, history: ProjectHistory? = nil, modelCatalog: ModelCatalog? = nil,
-         localModels: LocalModelRegistry? = nil, displayPreferences: UserDefaults? = nil) {
+         localModels: LocalModelRegistry? = nil, displayPreferences: UserDefaults? = nil, sessionStorageRoot: URL? = nil) {
         let preferences = displayPreferences ?? (restoredSessions == nil ? .standard : nil)
         self.displayPreferences = preferences
         chatDisplayMode = ChatDisplayMode(rawValue: preferences?.string(forKey: ChatDisplayMode.defaultsKey) ?? "") ?? .showLogs
         self.modelCatalog = modelCatalog ?? ModelCatalog(defaults: restoredSessions == nil ? .standard : nil)
         automaticallyDiscoverModels = restoredSessions == nil
         self.localModels = localModels ?? .shared
-        self.stateStore = stateStore ?? WorkspaceStateStore()
+        let store = stateStore ?? WorkspaceStateStore()
+        self.stateStore = store
+        self.sessionStorageRoot = sessionStorageRoot
+            ?? restoredSessions?.first?.storageRoot
+            ?? (restoredSessions != nil ? store.directory.appendingPathComponent("Sessions", isDirectory: true) : nil)
         projectHistory = history
         historyEnabled = restoredSessions == nil || history != nil
         let saved = restoredSessions == nil || stateStore != nil ? self.stateStore.load() : nil
@@ -146,9 +173,14 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         streamStates = saved?.streams ?? [:]
         closedTabs = saved?.closedTabs ?? []
         projectStates = saved?.projects ?? [:]
+        removedProjects = Set(saved?.removedProjects ?? [])
         // Freeze migration in memory before navigation can save over the old layout.
         for (path, state) in projectStates {
             let ids = sessions.filter { $0.project.path == path }.map(\.id)
+            if restoredSessions == nil && ids.isEmpty && Session.isSystemTemporaryDirectory(URL(fileURLWithPath: path)) {
+                projectStates.removeValue(forKey: path)
+                continue
+            }
             let migrated = state.chatRegionLayout(validIDs: Set(ids), fallbackIDs: ids.filter { !closedTabs.contains($0) },
                                                   preferTabbed: saved?.layoutMode == .tabs)
             var updated = state
@@ -172,7 +204,8 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         }
         let initialProject = saved?.selectedProject ?? saved?.primary.flatMap { id in sessions.first { $0.id == id }?.project.path }
         if let path = initialProject, projects.contains(where: { $0.path == path }) { selectProject(path) }
-        else if let s = sessions.first(where: { !closedTabs.contains($0.id) }) { selectProject(s.project.path) }
+        else if let s = sessions.first(where: { $0.hasStartedConversation && !closedTabs.contains($0.id) && !removedProjects.contains($0.project.path) })
+            ?? sessions.first(where: { !closedTabs.contains($0.id) && !removedProjects.contains($0.project.path) }) { selectProject(s.project.path) }
         else { showWelcome() }
         splitResizeObserver = NotificationCenter.default.addObserver(forName: NSSplitView.didResizeSubviewsNotification, object: streamSplit.splitView, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.scheduleStateSave() }
@@ -184,7 +217,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         observeLocalModels()
         for session in sessions { configureQueue(for: session) }
         // Reattach to existing work without adding messages to the conversation.
-        for session in sessions { session.reconnectAfterRestart() }
+        for session in sessions where !removedProjects.contains(session.project.path) { session.reconnectAfterRestart() }
         historyCacheTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.stopped else { return }
@@ -192,7 +225,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             }
         }
         refreshNavigation()
-        for project in projects where projectStates[project.path]?.historyExpanded == true { discoverHistory(in: project.path) }
+        for project in visibleProjects where projectStates[project.path]?.historyExpanded == true { discoverHistory(in: project.path) }
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
 
@@ -247,6 +280,8 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         projectHistoryTable.focusRingType = .default
         projectHistoryTable.delegate = self; projectHistoryTable.dataSource = self; projectHistoryTable.target = self; projectHistoryTable.action = #selector(sidebarSelected)
         projectHistoryTable.setAccessibilityLabel("Projects")
+        let projectMenu = NSMenu(); projectMenu.delegate = self
+        projectHistoryTable.menu = projectMenu
         tableScroll.documentView = projectHistoryTable
         let inferenceControls = makeInferenceControls()
         let open = ThemedButton(title: "", target: nil, action: nil)
@@ -266,6 +301,8 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         let folderHeader = NSStackView(views: [foldersTitle, NSView(), open, projectUpButton, projectDownButton])
         folderHeader.orientation = .horizontal; folderHeader.alignment = .centerY
         folderHeader.spacing = 0
+        folderHeader.setCustomSpacing(12, after: open)
+        folderHeader.setCustomSpacing(8, after: projectUpButton)
         folderHeader.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 0)
         let folderSection = NSStackView(views: [folderHeader, tableScroll])
         folderSection.orientation = .vertical; folderSection.alignment = .leading; folderSection.spacing = 8
@@ -399,7 +436,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             if visible {
                 for column in self.columns { self.rememberDraft(column) }
                 if self.historyEnabled { self.localSearch.refresh() }
-            } else { self.searchOpenTask?.cancel() }
+            } else { self.searchOpenTask?.cancel(); self.scheduleVisibleTranscripts() }
         }
         localSearch.onOpen = { [weak self] result in self?.openSearchResult(result) }
         if historyEnabled { localSearch.refresh() }
@@ -462,7 +499,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                 return session.provider == provider && session.thread != nil && session.thread == document.thread
             }
             if target == nil {
-                let added = Session(project: URL(fileURLWithPath: document.project), title: result.document.title, thread: document.thread, provider: provider)
+                let added = Session(project: URL(fileURLWithPath: document.project), title: result.document.title, thread: document.thread, storageRoot: self.sessionStorageRoot, provider: provider)
                 self.sessions.append(added); target = added
             }
             guard let target, let index = self.sessions.firstIndex(where: { $0 === target }) else { return }
@@ -487,7 +524,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         providerPicker.selectItem(at: AgentProvider.allCases.firstIndex(of: currentProvider) ?? 0)
         providerPicker.target = self; providerPicker.action = #selector(providerSelected)
         providerPicker.setAccessibilityLabel("Agent provider")
-        providerPicker.toolTip = "Choose Codex, Claude Code or a model running on this Mac. Existing conversations keep their provider."
+        providerPicker.toolTip = "Choose Codex, Claude Code, Grok, Gemini, or a model running on this Mac. Existing conversations keep their provider."
         model.addItem(withTitle: initial.displayName); model.lastItem?.representedObject = initial.model
         model.target = self; model.action = #selector(modelSelected)
         model.menu?.delegate = self
@@ -536,7 +573,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private func newChat(in column: ChatColumn) {
         let folder = projectSelection.map { URL(fileURLWithPath: $0) } ?? Session.base.deletingLastPathComponent().appendingPathComponent("Workspace", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        sessions.append(Session(project: folder, provider: AgentProvider.selected)); select(sessions.count - 1, in: column); window?.makeFirstResponder(focusedColumn.prompt)
+        sessions.append(Session(project: folder, storageRoot: sessionStorageRoot, provider: AgentProvider.selected)); select(sessions.count - 1, in: column); window?.makeFirstResponder(focusedColumn.prompt)
     }
     private func showWelcome() {
         selected = nil; heading.stringValue = "Room to think"; status.stringValue = "Ready when you are"
@@ -638,10 +675,6 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         for column in columns { column.view.removeFromSuperview(); column.removeFromParent() }
         // The pane canvas stays in the window across layout changes. Laying a
         // tree out while detached is far slower, and it keeps its scroll position.
-        let showsCanvas = streamSplit.splitViewItems.count == 1 && streamSplit.splitViewItems[0].viewController === paneCanvas
-        if !showsCanvas {
-            for item in streamSplit.splitViewItems { streamSplit.removeSplitViewItem(item) }
-        }
         let controller = PaneLayoutController(layout: paneLayout, columns: columnStore, configureHost: { [weak self] host, column in
             self?.configurePaneHost(host, column)
         }, resized: { [weak self] in
@@ -650,13 +683,59 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         })
         // The canvas keeps its scroll position while the pane tree is swapped.
         // The window never grows to fit panes: they compact, then the area scrolls.
-        let topologyChanged = layoutController != nil
+        install(controller, animated: layoutController != nil)
+    }
+    private func install(_ controller: PaneLayoutController, animated: Bool) {
+        let showsCanvas = streamSplit.splitViewItems.count == 1 && streamSplit.splitViewItems[0].viewController === paneCanvas
+        if !showsCanvas {
+            for item in streamSplit.splitViewItems { streamSplit.removeSplitViewItem(item) }
+        }
+        // A project being restored scrolls to its place before its panes are
+        // judged on or off screen; otherwise the wrong ones would join the window.
+        controller.mountsVisiblePanes = !switchingProject
         layoutController = controller
         if !showsCanvas { streamSplit.addSplitViewItem(NSSplitViewItem(viewController: paneCanvas)) }
-        paneCanvas.setLayout(controller, animated: topologyChanged)
+        paneCanvas.setLayout(controller, animated: animated)
         window?.contentView?.layoutSubtreeIfNeeded()
         paneCanvas.fit()
         refreshPaneFocus()
+    }
+
+    // MARK: Parked projects
+
+    /// Set the panes on screen aside instead of tearing them down. Their chats
+    /// are released as if the panes had closed; only the views are kept.
+    private func parkCurrentPanes(for path: String) {
+        guard let layoutController else { return }
+        let parked = ParkedPanes(layout: layoutController.snapshot, columns: columnStore,
+                                 controller: layoutController, origin: paneCanvas.visibleRect.origin)
+        for column in columns { column.park() }
+        discardParkedPanes(path)
+        parkedPanes[path] = parked; parkedOrder.append(path)
+        for other in parkedOrder where removedProjects.contains(other) { discardParkedPanes(other) }
+        while parkedOrder.count > Self.parkedProjectLimit { discardParkedPanes(parkedOrder[0]) }
+    }
+    private func discardParkedPanes(_ path: String) {
+        parkedOrder.removeAll { $0 == path }
+        guard let parked = parkedPanes.removeValue(forKey: path) else { return }
+        for column in parked.columns.values {
+            // A send or an image import can finish after its project left the screen.
+            if let id = column.session?.id { drafts[id] = column.prompt.string; attachmentDrafts[id] = column.attachments }
+            column.view.removeFromSuperview(); column.removeFromParent()
+        }
+    }
+    /// Parked views carry what they were typeset with; a change to that discards them.
+    private func discardAllParkedPanes() {
+        for path in Array(parkedPanes.keys) { discardParkedPanes(path) }
+    }
+    /// Parked panes return only when they are exactly what a fresh restore would build.
+    private func takeParkedPanes(_ path: String, matching restored: ChatRegionLayout) -> ParkedPanes? {
+        guard let parked = parkedPanes[path] else { return nil }
+        let matches = restored.layout?.ids == parked.layout.ids && restored.regions.count == parked.columns.count
+            && restored.regions.allSatisfy { region in parked.columns[region.id].map { $0.session?.id == region.session } ?? false }
+        guard matches else { discardParkedPanes(path); return nil }
+        parkedPanes.removeValue(forKey: path); parkedOrder.removeAll { $0 == path }
+        return parked
     }
     private func configurePaneHost(_ host: TabSplitHostView, _ column: ChatColumn) {
         host.validate = { [weak self, weak column] payload, side in
@@ -677,6 +756,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         var activity: [String: (project: URL, latest: Date)] = [:]
         for session in sessions {
             let path = session.project.path
+            guard !removedProjects.contains(path) else { continue }
             var entry = activity[path] ?? (session.project, .distantPast)
             entry.latest = max(entry.latest, session.lastConversationActivity ?? .distantPast)
             activity[path] = entry
@@ -691,6 +771,13 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             return $0.project.path.localizedStandardCompare($1.project.path) == .orderedAscending
         }.map(\.project)
     }
+    /// A project with no chats is listed only while it is the open one.
+    private var visibleProjects: [URL] {
+        let withChats = Set(sessions.lazy.filter(\.hasStartedConversation).map(\.project.path))
+        return projects.filter {
+            $0.path == projectSelection || withChats.contains($0.path) || projectHistoryEntries[$0.path]?.isEmpty == false
+        }
+    }
     private func configure(_ column: ChatColumn) {
         column.setDisplayMode(chatDisplayMode)
         column.onSend = { [weak self, weak column] in
@@ -701,6 +788,9 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         }
         column.onNewChat = { [weak self, weak column] in
             guard let self, let column else { return }; self.newChat(in: column)
+        }
+        column.onOpenInChatGPT = { [weak self, weak column] in
+            guard let column else { return }; self?.openInChatGPT(from: column)
         }
         column.onChatDragEnded = { [weak self] in self?.layoutController?.clearPreviews() }
         column.onSplit = { [weak self, weak column] in
@@ -870,12 +960,15 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         SessionHistoryCache.trim(sessions)
         // Open panes and unsent drafts are workspace state, not conversations.
         // Also prune old draft ranks so their first message adds them at the top.
-        let started = sessions.filter(\.hasStartedConversation).map(\.id)
-        let visible = Set(started)
+        let startedChats = sessions.filter(\.hasStartedConversation)
+        let started = startedChats.map(\.id)
+        let known = Set(started)
         let existing = Set(sidebarConversationOrder)
         let newChats = started.filter { !existing.contains($0) }
-        sidebarConversationOrder = Array(newChats.reversed()) + sidebarConversationOrder.filter { visible.contains($0) }
-        conversationIDs = sidebarConversationOrder
+        sidebarConversationOrder = Array(newChats.reversed()) + sidebarConversationOrder.filter { known.contains($0) }
+        // A removed project's chats keep their rank for when it is opened again.
+        let visible = Set(startedChats.filter { !removedProjects.contains($0.project.path) }.map(\.id))
+        conversationIDs = sidebarConversationOrder.filter { visible.contains($0) }
         if historyEnabled && !stopped {
             let focused = focusedColumn.session?.id
             let open = Set(columns.compactMap { $0.session?.id })
@@ -886,7 +979,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             }
             threadSummaries.schedule(visibleSessions, generate: { [weak self] session, input in
                 guard let self else { throw CancellationError() }
-                if session.provider == .gemini {
+                if session.provider == .gemini || session.provider == .grok {
                     // Keep the prompt-derived title; do not launch another CLI
                     // with tools just to generate a sidebar label.
                     return session.title
@@ -905,7 +998,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
            let row = conversationIDs.firstIndex(of: currentID) {
             conversationSidebar.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         } else { conversationSidebar.deselectAll(nil) }
-        let orderedProjects = projects
+        let orderedProjects = visibleProjects
         projectRows = orderedProjects.flatMap { project -> [ProjectHistoryRow] in
             var rows: [ProjectHistoryRow] = [.project(project)]
             guard projectStates[project.path]?.historyExpanded == true else { return rows }
@@ -948,16 +1041,14 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         sampleTimer?.invalidate(); sampleTimer = nil; samplePane = nil
         if let existing = columns.first(where: { $0.session === s }) {
             target = existing
-            if target.transcriptDeferred {
-                target.attachDeferredTranscript()
-                restoreStreamState(in: target)
-            }
+            attachTranscript(in: target)
         } else if target.session != nil {
             let new = ChatColumn(); configure(new)
             bind(s)
-            new.display(s, draft: drafts[s.id] ?? "", attachments: attachmentDrafts[s.id] ?? [])
-            restoreStreamState(in: new)
+            // Sized by the pane tree first, so the chat is typeset once.
+            new.display(s, draft: drafts[s.id] ?? "", attachments: attachmentDrafts[s.id] ?? [], deferTranscript: true)
             insertPane(new, beside: target, side: .right)
+            attachTranscript(in: new)
             target = new
         }
         rememberDraft(target)
@@ -982,7 +1073,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private func refreshActivity() {
         activityTimer?.invalidate(); activityTimer = nil
         if session?.turn != nil {
-            sendButton.title = "Steer  ↵"
+            sendButton.title = "Steer"
             if startedAt == nil { startedAt = Date() }
             activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in
@@ -990,7 +1081,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                     self.activePane?.status.stringValue = "Working · \(Int(Date().timeIntervalSince(start)))s"
                 }
             }
-        } else { sendButton.title = "Send  ↵"; startedAt = nil }
+        } else { sendButton.title = "Send"; startedAt = nil }
     }
     @objc func selectPreviousTab(_ sender: Any?) { selectAdjacentTab(offset: -1) }
     @objc func selectNextTab(_ sender: Any?) { selectAdjacentTab(offset: 1) }
@@ -1017,10 +1108,10 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         let panel = NSOpenPanel(); panel.title = "Choose a project"; panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if sessions.contains(where: { $0.project.path == url.path }) { selectProject(url.path) }
-        else { sessions.append(Session(project: url, provider: AgentProvider.selected)); select(sessions.count - 1) }
+        else { sessions.append(Session(project: url, storageRoot: sessionStorageRoot, provider: AgentProvider.selected)); select(sessions.count - 1) }
     }
     @objc func newSession(_ sender: Any?) {
-        guard let project = session?.project else { openProject(sender); return }; sessions.append(Session(project: project, provider: AgentProvider.selected)); select(sessions.count - 1)
+        guard let project = session?.project else { openProject(sender); return }; sessions.append(Session(project: project, storageRoot: sessionStorageRoot, provider: AgentProvider.selected)); select(sessions.count - 1)
     }
     @objc private func conversationSelected() {
         let row = conversationSidebar.selectedRow
@@ -1040,7 +1131,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             }) { index = existing }
             else {
                 sessions.append(Session(project: URL(fileURLWithPath: path), title: entry.title,
-                                        thread: entry.thread, needsHistory: true, provider: entry.provider))
+                                        thread: entry.thread, storageRoot: sessionStorageRoot, needsHistory: true, provider: entry.provider))
                 index = sessions.count - 1
             }
             select(index, in: focusedColumn, centerPane: true)
@@ -1087,17 +1178,89 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     func selectProject(_ path: String) {
         defer { if projectStates[path]?.historyExpanded == true { discoverHistory(in: path) } }
         guard projectSelection != path || samplePane != nil else { return }
+        // Opening a removed project, or one of its chats, brings it back.
+        removedProjects.remove(path)
         rememberProject()
         restoreProject(path)
     }
 
-    private func restoreProject(_ path: String) {
+    /// Hide a project and its chats from the workspace. Nothing is deleted:
+    /// opening the folder again restores its chats and layout.
+    func removeProject(_ path: String) {
+        guard !removedProjects.contains(path), sessions.contains(where: { $0.project.path == path }) else { return }
+        let listed = visibleProjects.map(\.path)
+        let neighbor = listed.firstIndex(of: path).flatMap { index in
+            listed.indices.contains(index + 1) ? listed[index + 1] : index > 0 ? listed[index - 1] : nil
+        }
+        localSearch.dismiss()
+        historySearches[path]?.cancel()
+        // A hidden chat must not keep working where nobody can see or stop it.
+        for chat in sessions where chat.project.path == path && chat.turn != nil {
+            Task { @MainActor in try? await chat.interrupt() }
+        }
+        if projectSelection == path {
+            rememberProject()
+            removedProjects.insert(path)
+            if let neighbor { restoreProject(neighbor) } else { closeProject() }
+        } else {
+            removedProjects.insert(path)
+            refreshNavigation()
+        }
+        saveWorkspaceState()
+    }
+
+    private func confirmAndRemoveProject(_ path: String) {
+        let working = sessions.filter { $0.project.path == path && $0.turn != nil }.count
+        if working > 0 {
+            let alert = NSAlert()
+            alert.messageText = "Remove “\(URL(fileURLWithPath: path).lastPathComponent)” while it is working?"
+            alert.informativeText = "\(working) \(working == 1 ? "chat is" : "chats are") still working and will be stopped. No chats or files are deleted."
+            alert.addButton(withTitle: "Stop and Remove"); alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        removeProject(path)
+    }
+    @objc func removeCurrentProject(_ sender: Any?) {
+        if let path = projectSelection { confirmAndRemoveProject(path) }
+    }
+    @objc private func removeClickedProject(_ sender: NSMenuItem) {
+        if let path = sender.representedObject as? String { confirmAndRemoveProject(path) }
+    }
+
+    /// No project is open: back to the welcome pane, as on first launch.
+    private func closeProject() {
         switchingProject = true
         defer { switchingProject = false; scheduleStateSave() }
         sampleTimer?.invalidate(); sampleTimer = nil; samplePane = nil
         for column in columns {
             column.session?.detach(column.stream)
             column.view.removeFromSuperview(); column.removeFromParent()
+        }
+        layoutController = nil
+        paneCanvas.setLayout(nil)
+        projectSelection = nil; selected = nil; hasDeferredTranscripts = false
+        primaryColumn = ChatColumn(); configure(primaryColumn)
+        columnStore = [primaryColumn.columnID: primaryColumn]
+        paneLayout = .pane(primaryColumn.columnID)
+        activeColumnID = primaryColumn.columnID
+        activePane = nil
+        window?.title = "ThoughtStream"
+        showWelcome()
+        refreshActivity(); refreshProviderControls(); refreshNavigation()
+    }
+
+    private func restoreProject(_ path: String) {
+        switchingProject = true
+        defer { switchingProject = false; scheduleStateSave() }
+        let leaving = samplePane == nil && showsPaneCanvas ? projectSelection : nil
+        sampleTimer?.invalidate(); sampleTimer = nil; samplePane = nil
+        if let leaving, leaving != path, !removedProjects.contains(leaving) {
+            parkCurrentPanes(for: leaving)
+        } else {
+            for column in columns {
+                column.session?.detach(column.stream)
+                column.view.removeFromSuperview(); column.removeFromParent()
+            }
         }
         layoutController = nil
         paneCanvas.setLayout(nil)
@@ -1108,41 +1271,60 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         paneCanvas.usesCompactColumnSizing = state.compactColumnSizing ?? false
         let validIDs = Set(sessions.filter { $0.project.path == path }.map(\.id))
         let restored = state.chatRegionLayout(validIDs: validIDs, fallbackIDs: projectChatIndices(path).map { sessions[$0].id })
-        columnStore = [:]
-        hasDeferredTranscripts = restored.regions.count > PaneLayout.visibleColumnsBeforeScrolling
-        for region in restored.regions {
-            let column = ChatColumn(id: region.id); configure(column)
-            columnStore[region.id] = column
-            let current = sessions.first { $0.id == region.session && $0.project.path == path }
-            if let current {
-                bind(current)
-                if let stream = region.stream { column.streamStates[current.id] = stream }
+        // Every pane takes its transcript after the tree has sized it. A chat
+        // typeset before then is typeset again at each width the layout passes through.
+        hasDeferredTranscripts = true
+        let parked = takeParkedPanes(path, matching: restored)
+        if let parked {
+            columnStore = parked.columns
+            paneLayout = parked.layout
+            for column in parked.columns.values { column.setDisplayMode(chatDisplayMode) }
+        } else {
+            columnStore = [:]
+            for region in restored.regions {
+                let column = ChatColumn(id: region.id); configure(column)
+                columnStore[region.id] = column
+                let current = sessions.first { $0.id == region.session && $0.project.path == path }
+                if let current {
+                    bind(current)
+                    if let stream = region.stream { column.streamStates[current.id] = stream }
+                }
+                column.display(current, draft: current.flatMap { drafts[$0.id] } ?? "", attachments: current.flatMap { attachmentDrafts[$0.id] } ?? [],
+                               deferTranscript: true)
             }
-            column.display(current, draft: current.flatMap { drafts[$0.id] } ?? "", attachments: current.flatMap { attachmentDrafts[$0.id] } ?? [],
-                           deferTranscript: hasDeferredTranscripts && region.id != restored.focused)
+            paneLayout = restored.layout
         }
-        paneLayout = restored.layout
         primaryColumn = columns[0]
         let openIDs = Set(columns.compactMap { $0.session?.id })
         closedTabs.removeAll { openIDs.contains($0) }
-        renderLayout()
+        if let parked {
+            install(parked.controller, animated: false)
+            paneCanvas.scroll(to: parked.origin)
+        } else { renderLayout() }
         selected = primaryColumn.session.flatMap { current in sessions.firstIndex { $0 === current } }
-        for column in columns where !column.transcriptDeferred { restoreStreamState(in: column) }
         let focused = restored.focused.flatMap { columnStore[$0] } ?? primaryColumn
         revealPane(focused, animated: false)
+        layoutController?.mountsVisiblePanes = true
+        paneCanvas.mountVisiblePanes()
+        // The focused chat loads even when the window cannot show its pane yet.
+        attachTranscript(in: focused)
         activeColumnID = focused.columnID
         activePane = focused.stream; refreshProviderControls(); window?.makeFirstResponder(focused.prompt)
         window?.title = focused.session?.sidebarTitle ?? "ThoughtStream"
         status.stringValue = focused.session.map { $0.ready ? "Connected" : "Ready to connect" } ?? "Ready"
         refreshActivity(); refreshNavigation()
-        for column in columns where !column.transcriptDeferred {
-            if let session = column.session { loadHistoryIfNeeded(session) }
-        }
+        if let session = focused.session { loadHistoryIfNeeded(session) }
         updateVisibleTranscripts()
     }
 
+    private func attachTranscript(in column: ChatColumn) {
+        guard column.transcriptDeferred else { return }
+        // A pane that kept its chat while its project was away keeps its place in it.
+        if !column.attachDeferredTranscript() { restoreStreamState(in: column) }
+    }
+
     private func scheduleVisibleTranscripts() {
-        guard hasDeferredTranscripts, !switchingProject, !transcriptUpdateScheduled, !stopped else { return }
+        guard !switchingProject, !transcriptUpdateScheduled, !stopped else { return }
         transcriptUpdateScheduled = true
         DispatchQueue.main.async { [weak self] in
             self?.transcriptUpdateScheduled = false
@@ -1151,11 +1333,12 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     }
 
     private func updateVisibleTranscripts() {
-        guard hasDeferredTranscripts, showsPaneCanvas, !stopped else { return }
+        guard showsPaneCanvas, !stopped else { return }
+        paneCanvas.mountVisiblePanes()
+        guard hasDeferredTranscripts else { return }
         let pending = columnStore.values.filter { $0.transcriptDeferred }
-        for column in pending where !column.view.visibleRect.isEmpty {
-            column.attachDeferredTranscript()
-            restoreStreamState(in: column)
+        for column in pending where column.isMounted && !column.view.visibleRect.isEmpty {
+            attachTranscript(in: column)
             if let session = column.session { loadHistoryIfNeeded(session) }
         }
         hasDeferredTranscripts = pending.contains { $0.transcriptDeferred }
@@ -1205,8 +1388,10 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private func loadHistoryIfNeeded(_ session: Session) {
         // Gemini conversations already have their native saved feed. Do not
         // start a Codex history reader for a different provider's session ID.
-        guard session.provider != .gemini else { return }
+        guard session.provider != .gemini && session.provider != .grok else { return }
         guard historyEnabled, !stopped, session.thread != nil, session.turn == nil, historyLoads[session.id] == nil else { return }
+        if !session.needsHistory, let synced = historySyncs[session.id],
+           Date().timeIntervalSince(synced) < Self.historySyncInterval { return }
         for column in columns where column.session === session { column.stream.status.stringValue = "Loading previous conversation…" }
         historyLoads[session.id] = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1215,6 +1400,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                 if session.provider == .claude { try await session.loadClaudeHistory(refresh: true) }
                 else { try await session.loadHistory(using: self.historyReader(), refresh: true) }
                 try Task.checkCancellation()
+                self.historySyncs[session.id] = Date()
                 for column in self.columns where column.session === session { column.stream.status.stringValue = "Previous conversation loaded" }
                 self.refreshNavigation()
             } catch {
@@ -1234,6 +1420,8 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             }
         }
         refreshProviderControls()
+        // An unstarted chat switches provider in place, so its header mark must follow.
+        for column in columns { column.updateHeader() }
     }
     private func refreshProviderControls() {
         let provider = currentProvider
@@ -1244,6 +1432,18 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     }
     func menuWillOpen(_ menu: NSMenu) {
         if menu === model.menu { refreshModelsIfNeeded() }
+    }
+    /// The Projects list offers its menu on project rows only.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === projectHistoryTable.menu else { return }
+        menu.removeAllItems()
+        // A keyboard-opened menu has no clicked row; it acts on the selection.
+        let row = projectHistoryTable.clickedRow >= 0 ? projectHistoryTable.clickedRow : projectHistoryTable.selectedRow
+        guard projectRows.indices.contains(row), case .project(let project) = projectRows[row] else { return }
+        let remove = NSMenuItem(title: "Remove Project", action: #selector(removeClickedProject(_:)), keyEquivalent: "")
+        remove.target = self; remove.representedObject = project.path
+        remove.toolTip = "Hide this project and its chats. Nothing is deleted; open the folder again to bring it back."
+        menu.addItem(remove)
     }
     private func refreshModelsIfNeeded() {
         let provider = currentProvider
@@ -1281,6 +1481,14 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                     self.modelCatalog.update(ModelCatalog.geminiRecords, for: .gemini)
                     return
                 }
+                if provider == .grok {
+                    let executable = try GrokConnection.executable()
+                    let list = try await GrokConnection.listModels(executable: executable)
+                    try Task.checkCancellation()
+                    guard !self.stopped else { return }
+                    self.modelCatalog.update(list, for: .grok)
+                    return
+                }
                 let executable = try provider == .claude ? ClaudeConnection.executable() : CodexExecutable.resolve(allowPrompt: false)
                 let list = try await ProviderModelDiscovery.models(for: provider, executable: executable)
                 try Task.checkCancellation()
@@ -1307,7 +1515,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         alert.informativeText = "Enter the model ID supplied by your provider. It will be saved in this provider’s model list."
         alert.addButton(withTitle: "Add Model"); alert.addButton(withTitle: "Cancel")
         let id = NSTextField(), name = NSTextField()
-        id.placeholderString = provider == .claude ? "claude-fable-5-2" : provider == .gemini ? "gemini-4-carbon" : provider == .local ? "ollama|llama3.2" : "Model ID"
+        id.placeholderString = provider == .claude ? "claude-fable-5-2" : provider == .gemini ? "gemini-4-carbon" : provider == .grok ? "grok-4.7" : provider == .local ? "ollama|llama3.2" : "Model ID"
         id.setAccessibilityLabel("Model ID"); name.setAccessibilityLabel("Display name (optional)")
         let fields = NSStackView(views: [NSTextField(labelWithString: "Model ID"), id, NSTextField(labelWithString: "Display name (optional)"), name])
         fields.orientation = .vertical; fields.alignment = .leading; fields.spacing = 8
@@ -1355,7 +1563,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         let selectedModel = model.selectedItem?.representedObject as? String ?? ""
         let supportsFast = provider != .claude || InferenceSettings.supportsClaudeFastMode(selectedModel, in: models)
         // A local model has one speed: this Mac's.
-        speed.isHidden = [.local, .gemini].contains(provider)
+        speed.isHidden = [.local, .gemini, .grok].contains(provider)
         speed.removeAllItems()
         speed.autoenablesItems = false
         // Keep speed choices discoverable; sending checks runtime availability.
@@ -1425,6 +1633,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         }
         action("New Chat", "square.and.pencil", "⌘N", "create conversation", #selector(newChat(_:)))
         action("Open Project…", "folder", "⌘O", "directory workspace", #selector(openProject(_:)))
+        action("Remove Project", "folder.badge.minus", "", "hide close folder", #selector(removeCurrentProject(_:)))
         action("Settings…", "gearshape", "⌘,", "preferences model", #selector(showSettings(_:)))
         action(chatDisplayMode == .showLogs ? "Show Just Chat" : "Show Logs", "text.bubble", "⇧⌘L", "display activity", #selector(toggleChatDisplayMode(_:)))
         action("Split Right", "rectangle.split.2x1", "⌘P", "pane", #selector(splitStream(_:)))
@@ -1439,7 +1648,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             guard let self else { return }
             self.window?.makeFirstResponder(self.localSearch.field)
         })
-        for id in sidebarConversationOrder {
+        for id in conversationIDs {
             guard let chat = sessions.first(where: { $0.id == id }) else { continue }
             items.append(CommandBarItem(id: id.uuidString, title: chat.sidebarTitle,
                                         detail: "Chat · \(chat.project.lastPathComponent) · \(chat.provider.label)",
@@ -1449,7 +1658,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                 self.select(index, centerPane: true)
             })
         }
-        for project in projects {
+        for project in visibleProjects {
             items.append(CommandBarItem(id: project.path, title: project.lastPathComponent,
                                         detail: "Project · \(project.path)", symbol: "folder") { [weak self] in
                 self?.localSearch.dismiss()
@@ -1500,6 +1709,10 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                 try await session.connect(GeminiConnection.executable())
                 return
             }
+            if session.provider == .grok {
+                try await session.connect(GrokConnection.executable())
+                return
+            }
             let executable = try session.provider == .claude ? ClaudeConnection.executable() : CodexExecutable.resolve(allowPrompt: false)
             try await session.connect(executable)
             guard try await session.isAuthenticated() else {
@@ -1540,6 +1753,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             ? localModels.preferredModel()?.name : nil
         guard offer != QueuedChatPresentation.localModelName else { return }
         QueuedChatPresentation.localModelName = offer
+        discardAllParkedPanes()
         for column in columns where column.session?.outbox.pending != nil { column.conversation.rerender() }
     }
 
@@ -1571,7 +1785,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             }
             let context = source.history.filter { $0.queuedMessageID == nil }
             guard let message = try source.withdrawQueuedChat(id) else { return }
-            let chat = Session(project: source.project, title: source.title == "New chat" ? "New chat" : source.title + " · local", provider: .local)
+            let chat = Session(project: source.project, title: source.title == "New chat" ? "New chat" : source.title + " · local", storageRoot: self.sessionStorageRoot, provider: .local)
             let settings = InferenceSettings(model: model.identifier, effort: "default", tier: "default")
             chat.setInferenceSettings(settings)
             chat.importSearchHistory(context)
@@ -1662,7 +1876,9 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     /// Reveal list/keyboard selections and layout changes. Direct interaction
     /// inside a pane keeps the content under the pointer stationary.
     private func revealPane(_ column: ChatColumn, animated: Bool = true, centerHorizontally: Bool = false) {
-        guard layoutController != nil, column.isViewLoaded else { return }
+        guard let layoutController, column.isViewLoaded else { return }
+        // An off-screen pane has no views in the window to scroll to yet.
+        layoutController.mountPane(column.columnID)
         paneCanvas.reveal(column.view, animated: animated, centerHorizontally: centerHorizontally)
     }
 
@@ -1777,7 +1993,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         guard canSplit(column, on: side) else { return }
         if column.session == nil { newChat(in: column); return }
         guard let path = projectSelection else { return }
-        let s = Session(project: URL(fileURLWithPath: path), provider: AgentProvider.selected); sessions.append(s); bind(s)
+        let s = Session(project: URL(fileURLWithPath: path), storageRoot: sessionStorageRoot, provider: AgentProvider.selected); sessions.append(s); bind(s)
         let new = ChatColumn(); configure(new)
         new.display(s)
         insertPane(new, beside: column, side: side)
@@ -1829,6 +2045,22 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         scheduleStateSave()
     }
     @objc func forkSession(_ sender: Any?) { guard let s = focusedColumn.session else { return }; run { let fork = try await s.fork(); self.sessions.append(fork); self.select(self.sessions.count - 1) } }
+    @objc func openInChatGPT(_ sender: Any?) {
+        guard samplePane == nil else { return }
+        openInChatGPT(from: focusedColumn)
+    }
+
+    private func openInChatGPT(from column: ChatColumn) {
+        guard let url = column.session?.chatGPTURL else { return }
+        guard !chatGPTOpener(url) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t open ChatGPT"
+        alert.informativeText = "macOS couldn’t open this Codex conversation. Install or open the ChatGPT desktop app, then try again."
+        alert.addButton(withTitle: "OK")
+        if let present = chatGPTOpenFailurePresenter { present(alert) }
+        else if let window { alert.beginSheetModal(for: window) }
+        else { alert.runModal() }
+    }
     @objc func exportLog(_ sender: Any?) {
         guard let s = session else { return }; let panel = NSSavePanel(); panel.nameFieldStringValue = "ThoughtStream-\(s.id.uuidString).jsonl"
         if panel.runModal() == .OK, let url = panel.url { do { try s.export(url) } catch { NSAlert(error: error).runModal() } }
@@ -1861,7 +2093,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         guard !switchingProject else { return }
         rememberProject()
         let current = projectSelection.flatMap { projectStates[$0] }
-        stateStore.save(WorkspaceSnapshot(primary: current?.primary, secondary: current?.secondary, drafts: drafts, streams: streamStates, windowFrame: window.map { NSStringFromRect($0.styleMask.contains(.fullScreen) ? normalFrame ?? $0.frame : $0.frame) }, closedTabs: closedTabs, selectedProject: projectSelection, projects: projectStates, attachmentDrafts: attachmentDrafts, sidebarChatFraction: Double(sidebarSplit.chatFraction), sidebarConversationOrder: sidebarConversationOrder))
+        stateStore.save(WorkspaceSnapshot(primary: current?.primary, secondary: current?.secondary, drafts: drafts, streams: streamStates, windowFrame: window.map { NSStringFromRect($0.styleMask.contains(.fullScreen) ? normalFrame ?? $0.frame : $0.frame) }, closedTabs: closedTabs, selectedProject: projectSelection, projects: projectStates, attachmentDrafts: attachmentDrafts, sidebarChatFraction: Double(sidebarSplit.chatFraction), removedProjects: removedProjects.isEmpty ? nil : removedProjects.sorted(), sidebarConversationOrder: sidebarConversationOrder))
     }
     /// Full screen is not a size to reopen at; remember the windowed frame.
     private var normalFrame: NSRect?
@@ -1882,6 +2114,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     /// typeset rows need an explicit pass.
     private func applyInterfaceStyle() {
         guard let window else { return }
+        discardAllParkedPanes()
         window.appearance = InterfaceStyle.current.appearance
         window.backgroundColor = FeedPalette.canvas
         applyHeaderStyle()
@@ -1904,6 +2137,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         commandBar.dismiss(restoreFocus: false)
         paneCanvas.cancelCloseTransition()
         stopped = true
+        discardAllParkedPanes()
         threadSummaries.stop()
         localSearch.stop(); searchOpenTask?.cancel()
         offlineIndicator?.stop(); offlineIndicator = nil
@@ -2044,8 +2278,10 @@ extension WorkspaceWindow: NSMenuItemValidation {
         case #selector(forkSession(_:)), #selector(interrupt(_:)), #selector(send(_:)):
             return focusedColumn.session != nil
         case #selector(exportLog(_:)): return session != nil
+        case #selector(openInChatGPT(_:)): return samplePane == nil && focusedColumn.session?.chatGPTURL != nil
         case #selector(selectPreviousProject(_:)), #selector(selectNextProject(_:)):
             return projectUpButton.isEnabled
+        case #selector(removeCurrentProject(_:)): return projectSelection != nil && samplePane == nil
         case #selector(closeFocusedPane(_:)):
             return samplePane == nil && (columns.count > 1 || focusedColumn.session != nil)
         case #selector(singlePane(_:)),

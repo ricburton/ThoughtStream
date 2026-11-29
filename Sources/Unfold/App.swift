@@ -92,11 +92,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let file = group("File", [
             entry("New Chat", #selector(WorkspaceWindow.newChat(_:)), "n"),
             entry("Open Project…", #selector(WorkspaceWindow.openProject(_:)), "o"),
+            entry("Remove Project", #selector(WorkspaceWindow.removeCurrentProject(_:))),
             separator,
             entry("Close Chat", #selector(WorkspaceWindow.closeTab(_:)), "w"),
             entry("Reopen Closed Chat", #selector(WorkspaceWindow.reopenClosedTab(_:)), "t", [.command, .shift]),
             separator,
             entry("Fork Session", #selector(WorkspaceWindow.forkSession(_:))),
+            entry("Open in ChatGPT", #selector(WorkspaceWindow.openInChatGPT(_:))),
             entry("Export Protocol…", #selector(WorkspaceWindow.exportLog(_:)), "e", [.command, .shift])
         ], target: workspace)
         alias(file, #selector(WorkspaceWindow.newChat(_:)), "t")

@@ -389,6 +389,7 @@ struct WorkspaceSnapshot: Codable {
 final class WorkspaceStateStore {
     private let queue = DispatchQueue(label: "app.unfold.workspace-state", qos: .utility)
     private let url: URL
+    var directory: URL { url.deletingLastPathComponent() }
     init(url: URL? = nil) {
         self.url = url ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("UnfoldNative/workspace-state.json")

@@ -24,6 +24,7 @@ final class ModelCatalog {
         switch provider {
         case .claude: fallback = InferenceSettings.claudeModels.map { ["model": $0.id, "displayName": $0.name] }
         case .gemini: fallback = Self.geminiRecords
+        case .grok: fallback = Self.grokRecords
         case .codex: fallback = [["model": InferenceSettings.preferred.model, "displayName": InferenceSettings.preferred.displayName]]
         // Only what is actually on this Mac. An empty list is the truth.
         case .local: fallback = []
@@ -31,7 +32,10 @@ final class ModelCatalog {
         // Keep the new release available with an older CLI's cached list, too.
         let seed: [[String: Any]] = provider == .claude
             ? [["model": InferenceSettings.claudePreferredModel, "displayName": "Fable 5.2"]]
-            : provider == .gemini ? Self.geminiRecords : []
+            : provider == .gemini ? Self.geminiRecords
+            : provider == .grok ? [["model": InferenceSettings.grokPreferredModel, "displayName": "Grok 4.7",
+                                    "supportedReasoningEfforts": InferenceSettings.grokEfforts.map { ["reasoningEffort": $0] },
+                                    "defaultReasoningEffort": "xhigh"]] : []
         var seen = Set<String>()
         return ((available.isEmpty ? fallback : available) + seed + (custom[provider] ?? [])).filter {
             guard let id = Self.identifier($0), seen.insert(id).inserted else { return false }
@@ -89,6 +93,12 @@ final class ModelCatalog {
     static var geminiRecords: [[String: Any]] {
         InferenceSettings.geminiModels.map { ["model": $0.id, "displayName": $0.name] }
     }
+    static var grokRecords: [[String: Any]] {
+        let efforts = InferenceSettings.grokEfforts.map { ["reasoningEffort": $0] }
+        return InferenceSettings.grokModels.map {
+            ["model": $0.id, "displayName": $0.name, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "xhigh"]
+        }
+    }
     private static func key(_ provider: AgentProvider, _ kind: String) -> String { "thoughtstream.models.\(provider.rawValue).\(kind)" }
     private static func decode(_ data: Data?) -> [[String: Any]] {
         guard let data else { return [] }
@@ -104,6 +114,7 @@ enum ProviderModelDiscovery {
         // Gemini CLI has no account-scoped model-list endpoint. Keep this
         // release catalog and custom IDs available without starting a chat.
         if provider == .gemini { return ModelCatalog.geminiRecords }
+        if provider == .grok { return try await GrokConnection.listModels(executable: executable) }
         if provider == .local {
             await LocalModelRegistry.shared.refresh()
             return LocalModelRegistry.shared.records

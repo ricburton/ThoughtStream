@@ -17,10 +17,10 @@ ThoughtStream is a native Mac workspace for coding agents. Open a project folder
 ## Getting started
 
 1. [Download ThoughtStream for Mac](https://github.com/ricburton/ThoughtStream/releases/latest/download/ThoughtStream.dmg), open the disk image and drag **ThoughtStream Beta** to **Applications**. The app is signed and notarized by Apple.
-2. Open **ThoughtStream → Settings → Accounts → Codex**. Choose **Connect Local Codex** to use your ChatGPT sign-in, or enter your OpenAI project key and choose **Connect with API Key**. The app includes Codex. Claude Code, Gemini CLI and local models use their own installations.
+2. Open **ThoughtStream → Settings → Accounts → Codex**. Choose **Connect Local Codex** to use your ChatGPT sign-in, or enter your OpenAI project key and choose **Connect with API Key**. The packaged beta includes Codex. Claude Code, the Grok CLI, Gemini CLI and local models use their own installations in builds that support them.
 3. Open a project folder and start a chat. Try “Explain how this project starts up.” Open **Show logs** to follow the agent’s commands and output.
 
-For later betas, choose **ThoughtStream → Check for Updates…**. The app checks for updates every four hours, and you choose when to install.
+For later betas, choose **ThoughtStream → Check for Updates…**. The app checks its signed beta feed every four hours. You choose when to install, and an update restart waits for active work to finish.
 
 [Release notes](https://github.com/ricburton/ThoughtStream/releases) · [Report a problem](https://github.com/ricburton/ThoughtStream/issues)
 
@@ -75,11 +75,23 @@ Claude's approval mode follows Claude Code permissions, rather than the Codex wo
 
 Choose **Gemini** in the provider menu. The model picker includes **Gemini 4 Carbon**, **Neon**, **Hydrogen**, **Argon**, and **Gemini 3.8 Flash**, using the IDs in [Google's model catalog](https://aistudio.google.com/docs/models) (verified November 21, 2026). Carbon is the default for new Gemini chats. Each conversation keeps its selected model; **Add Model…** saves additional IDs. This is a bundled release catalog, not an account availability check; refreshing restores the bundled entries and preserves custom models.
 
-Install the [official Gemini CLI](https://geminicli.com/docs/get-started/installation/) with `npm install -g @google/gemini-cli`, then run `gemini` in Terminal to sign in. ThoughtStream uses that installation and its credentials. Account/model access is checked by Gemini when sending; unavailable models and sign-in errors appear in the chat. Advanced setups can set the `geminiPath` app preference to their executable.
+Install Google's [Antigravity CLI](https://antigravity.google/docs/install), then run `agy` in Terminal to sign in. ThoughtStream prefers `agy` for new Gemini conversations and uses its existing credentials. The legacy `gemini` CLI remains supported for existing conversations and as a fallback when Antigravity is not installed. Account/model access is checked when sending; unavailable models and sign-in errors appear in the chat. Advanced setups can set the `geminiPath` app preference to their executable (`agy` or `gemini`).
 
 Replies, tool activity, image attachments, stopping, and resuming the exact CLI session are supported. Changing models applies to the next turn. Additional messages wait until the current turn finishes. Failed Gemini turns are not automatically resent, because missing output does not prove the provider rejected the request. Forking and importing external Gemini history are not supported yet. Sidebar titles use the first prompt, without an extra model request.
 
-Gemini uses its CLI permissions: with normal access, actions requiring interactive approval are blocked because the headless interface cannot show approval prompts. **Full access** explicitly selects the CLI's `yolo` mode. Changing access stops the Gemini runtime. Speed and reasoning-effort controls are hidden because this adapter does not support those settings.
+Gemini uses its CLI permissions: with normal access, actions requiring interactive approval are blocked because the headless interface cannot show approval prompts. Antigravity is explicitly pinned to its standard mode with `request-review` permissions. **Full access** selects `--dangerously-skip-permissions` for Antigravity or `yolo` for the legacy CLI. Changing access stops the Gemini runtime. Speed and reasoning-effort controls are hidden because this adapter does not support those settings.
+
+The opt-in `THOUGHTSTREAM_TEST_LIVE_GEMINI=1` test in `AntigravityTests` checks a real reply and an exact-session follow-up using the signed-in account. Run it with `swift test --filter 'GeminiTests|AntigravityTests'` in an isolated source/build directory; it does not launch the app.
+
+## Grok
+
+Choose **Grok** in the provider menu. The default is **Grok 4.7** at **Extra High** effort, the strongest text model and effort in the [xAI catalog](https://docs.x.ai/developers/models) (verified November 26, 2026). The bundled list also includes Grok 4.7 Fast, 4.6, 4.5 and 4.3 until `grok models` replaces it with the models on this account. **Grok 4.7** stays available if an older CLI list omits it. **Add Model…** saves any other model ID. Each conversation keeps its own model and effort. There is no speed picker: the Grok CLI has no service tier.
+
+Install the [Grok CLI](https://docs.x.ai) and sign in with `grok login`, or export `XAI_API_KEY`. ThoughtStream runs `grok` headlessly in the project folder and uses that existing sign-in. Account and model access are checked when a message is sent. Set the `grokPath` app preference if `grok` is not on `PATH`.
+
+Replies, reasoning, tool activity, image attachments, stopping, and resuming the exact CLI session are supported. Changing the model or effort applies on the next turn. Further messages wait until the current turn finishes. A failed turn is not resent automatically, because a missing result does not prove the request was rejected. Forking and importing existing Grok sessions are not supported yet. Sidebar titles use the first prompt, without a second model call.
+
+Normal access uses `--permission-mode default`. Headless Grok cannot show an approval prompt, so an action that needs approval is refused. **Full access** uses `--permission-mode bypassPermissions`. Changing access stops the Grok process. Turns pass `--no-memory`, so a ThoughtStream chat does not read or write Grok’s cross-session memory.
 
 ## Local models
 
@@ -129,6 +141,8 @@ Local chats need no account and no Internet. Each chat has its own connection an
 - Restarting or reconnecting never inserts a continuation message. Codex runs behind a private local socket, so an active chat process can survive the window closing and the next launch rejoins its original thread. Local reconnection works while Internet probes are offline; network recovery does not require restarting the app. Idle runtimes are stopped on quit. If the runtime itself was killed, ThoughtStream restores its saved history without automatically starting another turn. Claude reconnects its saved conversation without sending a prompt.
 
 The app keeps its legacy storage location and bundle identifier to preserve existing chats and settings. Chats are stored at `~/Library/Application Support/UnfoldNative/Sessions`. General chats use the sibling `Workspace` folder. Saved sessions resume their original provider conversation when you reconnect. ThoughtStream does not import ChatGPT web history or hosted connectors.
+
+For a Codex conversation, choose **Open in ChatGPT** from the chat’s **…** menu or the **File** menu to open the same local thread in the ChatGPT desktop app. This uses the [documented Codex desktop link](https://learn.chatgpt.com/docs/app/commands#deep-links), preserving the original thread instead of copying the transcript. The action is unavailable until the chat has its own Codex thread, and for other providers. It does not upload the conversation into ordinary ChatGPT web history.
 
 ## Permissions
 

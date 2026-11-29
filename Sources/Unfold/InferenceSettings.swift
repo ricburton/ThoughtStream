@@ -10,6 +10,13 @@ struct InferenceSettings: Codable, Equatable {
     static let preferred = InferenceSettings(model: "gpt-6-astra", effort: "high", tier: "default")
     static let tiers = ["default", "fast", "ultrafast"]
     // https://aistudio.google.com/docs/models — verified 2026-11-21.
+    /// Verified against docs.x.ai/developers/models and `grok models` on 2026-11-26.
+    /// Grok 4.7 is the flagship. Extra High is the strongest effort that model advertises.
+    static let grokPreferredModel = "grok-4.7"
+    static let grokModels: [(id: String, name: String)] = [
+        ("grok-4.7", "Grok 4.7"), ("grok-4.7-build-fast", "Grok 4.7 Fast"),
+        ("grok-4.6", "Grok 4.6"), ("grok-4.5", "Grok 4.5"), ("grok-4.3", "Grok 4.3")]
+    static let grokEfforts = ["xhigh", "high", "medium", "low"]
     static let geminiPreferredModel = "gemini-4-carbon"
     static let geminiModels: [(id: String, name: String)] = [
         ("gemini-4-carbon", "Gemini 4 Carbon"), ("gemini-4-neon", "Gemini 4 Neon"),
@@ -27,7 +34,7 @@ struct InferenceSettings: Codable, Equatable {
     static func tiers(for provider: AgentProvider) -> [String] {
         switch provider {
         case .claude: return ["default", "fast"]
-        case .local, .gemini: return ["default"]
+        case .local, .gemini, .grok: return ["default"]
         case .codex: return tiers
         }
     }
@@ -75,6 +82,11 @@ struct InferenceSettings: Codable, Equatable {
             return InferenceSettings(model: defaults.string(forKey: "thoughtstream.gemini.model") ?? geminiPreferredModel,
                                      effort: "default", tier: "default")
         }
+        if provider == .grok {
+            return InferenceSettings(model: defaults.string(forKey: "thoughtstream.grok.model") ?? grokPreferredModel,
+                                     effort: defaults.string(forKey: "thoughtstream.grok.effort") ?? "xhigh",
+                                     tier: "default")
+        }
         if provider == .local {
             // Empty until a local model is chosen; the first one found is used then.
             return InferenceSettings(model: defaults.string(forKey: "thoughtstream.local.model") ?? "", effort: "default", tier: "default")
@@ -116,6 +128,11 @@ struct InferenceSettings: Codable, Equatable {
             defaults.set(model, forKey: "thoughtstream.gemini.model")
             return
         }
+        if provider == .grok {
+            defaults.set(model, forKey: "thoughtstream.grok.model")
+            defaults.set(effort, forKey: "thoughtstream.grok.effort")
+            return
+        }
         if provider == .local {
             if !model.isEmpty { defaults.set(model, forKey: "thoughtstream.local.model") }
             return
@@ -133,6 +150,7 @@ struct InferenceSettings: Codable, Equatable {
     }
     var displayName: String {
         if let name = Self.geminiModels.first(where: { $0.id == model })?.name { return name }
+        if let name = Self.grokModels.first(where: { $0.id == model })?.name { return name }
         if model == "gpt-6-astra" { return "GPT-6 Astra" }
         if model == "gpt-6.1-sol" { return "GPT-6.1 Sol" }
         if LocalModel.split(model) != nil { return LocalModel.shortName(model) }

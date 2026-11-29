@@ -42,10 +42,25 @@ enum ClaudeHistory {
         }
         return found.values.sorted { $0.updated > $1.updated }
     }
+    /// Enough to tell whether a transcript file has been written since it was read.
+    struct Stamp: Equatable, Sendable {
+        let size: Int
+        let modified: Date
+    }
+    private static func file(_ id: String, project: URL, root: URL) -> URL? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        let candidates = [directory(project, root: root), directory(project.resolvingSymlinksInPath(), root: root)].map { $0.appendingPathComponent(id + ".jsonl") }
+        return candidates.first { FileManager.default.isReadableFile(atPath: $0.path) }
+    }
+    static func stamp(_ id: String, project: URL, root: URL = base) -> Stamp? {
+        guard let url = file(id, project: project, root: root),
+              let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize, let modified = values.contentModificationDate else { return nil }
+        return Stamp(size: size, modified: modified)
+    }
     static func transcript(_ id: String, project: URL, root: URL = base) throws -> [StreamRecord] {
         guard UUID(uuidString: id) != nil else { throw NSError(domain: "ThoughtStream", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid Claude session ID."]) }
-        let candidates = [directory(project, root: root), directory(project.resolvingSymlinksInPath(), root: root)].map { $0.appendingPathComponent(id + ".jsonl") }
-        guard let url = candidates.first(where: { FileManager.default.isReadableFile(atPath: $0.path) }) else {
+        guard let url = file(id, project: project, root: root) else {
             throw NSError(domain: "ThoughtStream", code: 1, userInfo: [NSLocalizedDescriptionKey: "Claude's local conversation is no longer available."])
         }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
@@ -65,7 +80,10 @@ enum ClaudeHistory {
             if let text = message["content"] as? String { append(role == "user" ? .user : .prose, text); continue }
             let blocks = message["content"] as? [[String: Any]] ?? []
             if role == "assistant" {
-                append(.prose, blocks.filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined(separator: "\n\n"), itemID: message["id"] as? String)
+                let text = blocks.filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
+                // A stand-in reply for a used-up allowance is the turn's error.
+                let failed = row["isApiErrorMessage"] as? Bool == true || row["is_api_error_message"] as? Bool == true
+                append(failed && UsageLimitNotice.matches(text) ? .error : .prose, text, itemID: message["id"] as? String)
             }
             for (index, block) in blocks.enumerated() {
                 let suffix = ":\(index)"

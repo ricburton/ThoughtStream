@@ -81,7 +81,9 @@ final class ProjectHistory {
             }
             turns = value
         }
-        return Self.records(turns: turns, createdAt: (thread["createdAt"] as? NSNumber)?.doubleValue ?? 0)
+        let createdAt = (thread["createdAt"] as? NSNumber)?.doubleValue ?? 0
+        // A long thread formats every tool call it made; keep that off the main thread.
+        return await Task.detached(priority: .userInitiated) { Self.records(turns: turns, createdAt: createdAt) }.value
     }
 
     private func pages(_ method: String, _ parameters: [String: Any]) async throws -> [[String: Any]] {
@@ -97,7 +99,7 @@ final class ProjectHistory {
         }
     }
 
-    static func records(turns: [[String: Any]], createdAt: Double) -> [StreamRecord] {
+    nonisolated static func records(turns: [[String: Any]], createdAt: Double) -> [StreamRecord] {
         var records: [StreamRecord] = []
         for turn in turns {
             let date = Date(timeIntervalSince1970: (turn["startedAt"] as? NSNumber)?.doubleValue ?? createdAt)

@@ -202,7 +202,10 @@ final class ClaudeConnection {
             let id = message["id"] as? String ?? UUID().uuidString
             let content = message["content"] as? [[String: Any]] ?? []
             let text = content.filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
-            if !text.isEmpty, parent == nil {
+            // Claude Code voices an API failure as a stand-in reply, then fails the
+            // turn with the same words. A used-up allowance is an error, not an answer.
+            let limitNotice = event["is_api_error_message"] as? Bool == true && UsageLimitNotice.matches(text)
+            if !text.isEmpty, parent == nil, !limitNotice {
                 lastText = (id, text)
                 emit("item/completed", ["item": ["id": id, "type": "agentMessage", "text": text, "phase": "commentary"]])
             }

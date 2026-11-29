@@ -47,18 +47,26 @@ final class InterfacePolishTests: XCTestCase {
             FeedHighlight(record: 2, kind: "Reply", title: "Final answer", summary: String(repeating: "Finished the review. ", count: 8)),
             FeedHighlight(record: 3, kind: "Command", title: "Run checks", summary: "Inspect the workspace", command: CommandActivity(state: .succeeded, startedAt: Date(), durationMs: 3_725_000, exitCode: 0))
         ]
-        for width: CGFloat in [116, 156, 210] {
+        for width: CGFloat in [108, 116, 156, 210, 320] {
             for entry in entries {
                 let cell = FeedOverviewCell(entry: entry)
-                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: entry.overviewHeight), styleMask: .borderless, backing: .buffered, defer: false)
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: FeedOverviewCell.height(for: entry, width: width)), styleMask: .borderless, backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false; window.contentView = cell
                 defer { window.close() }
                 cell.layoutSubtreeIfNeeded()
-                for label in descendants(cell).compactMap({ $0 as? NSTextField }).filter({ !$0.stringValue.isEmpty }) {
+                let labels = descendants(cell).compactMap { $0 as? NSTextField }
+                    .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.stringValue.isEmpty }
+                for label in labels {
                     let rect = label.convert(label.bounds, to: cell)
                     XCTAssertTrue(cell.bounds.insetBy(dx: -1, dy: -1).contains(rect), "Clipped overview label: \(label.stringValue), \(rect)")
                 }
-                XCTAssertNotNil(cell.toolTip, "Truncated details remain available")
+                for (index, label) in labels.enumerated() {
+                    for other in labels.dropFirst(index + 1) {
+                        XCTAssertFalse(label.convert(label.bounds, to: cell).intersects(other.convert(other.bounds, to: cell)),
+                                       "Overview labels overlap at \(width) pt: \(label.stringValue) / \(other.stringValue)")
+                    }
+                }
+                XCTAssertTrue(cell.toolTip?.contains(entry.overviewDetail) == true, "Full details remain available when the preview is shortened")
             }
         }
     }

@@ -15,16 +15,6 @@ extension FeedHighlight {
         return .activity
     }
 
-    var overviewHeight: CGFloat {
-        let height: CGFloat
-        switch prominence {
-        case .created, .reasoning: height = 116
-        case .response, .error: height = 96
-        case .activity: height = 76
-        }
-        return height - (showsOverviewMetadata ? 0 : 22)
-    }
-
     var showsOverviewBadge: Bool { !Self.sameLabel(title, overviewBadge) }
     var showsOverviewMetadata: Bool { showsOverviewBadge || command != nil }
     var overviewAccessibilityLabel: String {
@@ -39,6 +29,18 @@ extension FeedHighlight {
         // Commands are source content: case and whitespace can be meaningful.
         if let commandText, !commandText.isEmpty, !lines.contains(commandText) { lines.append(commandText) }
         return lines.joined(separator: "\n")
+    }
+    /// The overview is a navigation aid. Keep source excerpts in the tooltip
+    /// and full record instead of squeezing them beneath a filename.
+    var overviewPreview: String {
+        guard kind == "Changes" else { return overviewDetail }
+        let firstLine = overviewDetail.components(separatedBy: .newlines).first ?? ""
+        let counts = firstLine.components(separatedBy: " · ")
+        guard counts.count == 2,
+              let added = counts[0].split(separator: " ").first.flatMap({ Int($0) }),
+              let removed = counts[1].split(separator: " ").first.flatMap({ Int($0) }),
+              counts[0].hasSuffix(" added"), counts[1].hasSuffix(" removed") else { return firstLine }
+        return "+\(added) · −\(removed)"
     }
     private static func sameLabel(_ lhs: String, _ rhs: String) -> Bool {
         lhs.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()

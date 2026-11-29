@@ -28,19 +28,23 @@ final class SidebarTests: XCTestCase {
                 (workspace.tableView(table, viewFor: nil, row: $0) as? SidebarProjectCell)?.textField?.stringValue
             }
         }
+        // A project with no chats is listed only while it is the open one.
+        XCTAssertEqual(names(), ["Newest", "Working", "Older"])
+        workspace.selectProject(empty.project.path)
         XCTAssertEqual(names(), ["Newest", "Working", "Older", "Empty"])
         workspace.selectProject(working.project.path)
+        XCTAssertEqual(names(), ["Newest", "Working", "Older"])
         workspace.selectProject(newest.project.path)
         older.report(.system, "Connected again")
         older.onStatus?("Ready")
-        XCTAssertEqual(names(), ["Newest", "Working", "Older", "Empty"], "Connection bookkeeping must not reorder projects")
+        XCTAssertEqual(names(), ["Newest", "Working", "Older"], "Connection bookkeeping must not reorder projects")
         older.report(.user, "Working on this project again")
         older.onStatus?("Ready")
-        XCTAssertEqual(names(), ["Older", "Newest", "Working", "Empty"])
+        XCTAssertEqual(names(), ["Older", "Newest", "Working"])
         XCTAssertEqual((workspace.tableView(table, viewFor: nil, row: table.selectedRow) as? SidebarProjectCell)?.textField?.stringValue, "Newest")
         working.turn = nil
         working.onStatus?("Ready")
-        XCTAssertEqual(names(), ["Older", "Newest", "Working", "Empty"])
+        XCTAssertEqual(names(), ["Older", "Newest", "Working"])
     }
 
     @MainActor

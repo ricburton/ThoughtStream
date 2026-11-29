@@ -91,6 +91,7 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         table.backgroundColor = InterfaceStyle.isMatrix ? .clear : color
         controlBar.fill = FeedPalette.chatControls
     }
+    deinit { if let positionObserver { NotificationCenter.default.removeObserver(positionObserver) } }
     override func loadView() {
         let container = FeedResizeContainer()
         container.onWillResize = { [weak self] in self?.captureResizeAnchor() }
@@ -370,6 +371,8 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         return max(70, min(30_000, CGFloat(count / columns + 2) * size * 1.4 + 40))
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        // During a resize AppKit can ask for a row the feed no longer has.
+        guard records.indices.contains(row) else { return nil }
         let content = blocks(row)
         // The row measures its blocks while building; don't typeset them twice.
         let view = NativeFeedRow(blocks: content, width: contentWidth, images: images, reveal: textReveals[row],
@@ -740,6 +743,8 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         } else { restoreViewState(previous) }
     }
     func recordsSnapshot() -> [StreamRecord] { if !batch.isEmpty { flush() }; return records }
+    /// True when the feed holds exactly these records, with nothing waiting to be drawn.
+    func isShowing(_ values: [StreamRecord]) -> Bool { isViewLoaded && batch.isEmpty && feed.records == values }
     func updateCommand(_ activity: CommandActivity, itemID: String) {
         if !batch.isEmpty { flush() }
         if let row = feed.updateCommand(activity, itemID: itemID) { scheduleHighlights(from: row) }

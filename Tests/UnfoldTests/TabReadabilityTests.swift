@@ -13,6 +13,7 @@ final class ChatTitleReadabilityTests: XCTestCase {
             (.codex, "Astra chat", "gpt-6-astra", .openAI),
             (.claude, "Claude chat", "claude-fable-5-2", .anthropic),
             (.gemini, "Gemini chat", "gemini-4-carbon", .gemini),
+            (.grok, "Grok chat", "grok-4.7", .grok),
             (.local, "Local chat", "ollama|llama3.2", .local)
         ]
         for style in [InterfaceStyle.standard, .breathe] {

@@ -107,7 +107,7 @@ final class ChatTitleButton: NSButton {
         }
     }
     private func drawModelIdentity() {
-        let side: CGFloat = modelBrand == .gemini || modelBrand == .local ? 20 : 18
+        let side: CGFloat = modelBrand == .gemini || modelBrand == .grok || modelBrand == .local ? 20 : 18
         let top = Self.verticalInset + (20 - side) / 2
         let rect = NSRect(x: (20 - side) / 2,
                           y: isFlipped ? bounds.minY + top : bounds.maxY - top - side,
@@ -158,7 +158,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     let stream = StreamPane()
     let conversation = ConversationView(frame: .zero)
     let prompt = ComposerTextView()
-    let sendButton = ThemedButton(title: "Send  ↵", target: nil, action: nil)
+    let sendButton = ComposerSendButton(title: "Send", target: nil, action: nil)
     private let stopButton = ThemedButton(title: "Stop", target: nil, action: nil)
     let chatTitle = ChatTitleButton(title: "New chat", target: nil, action: nil)
     private let splitButton = NSButton()
@@ -203,11 +203,16 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     private(set) var attachments: [ChatAttachment] = []
     private(set) var isImportingImages = false
     var session: Session?
+    /// False while the pane is off screen and its views are out of the window.
+    var isMounted: Bool { isViewLoaded && view.superview != nil }
     private(set) var transcriptDeferred = false
+    /// The pane left the screen with its chat typeset and may return unchanged.
+    private var keepsParkedTranscript = false
     var streamStates: [UUID: StreamViewState] = [:]
     var onSend: (() -> Void)?
     var onStop: (() -> Void)?
     var onNewChat: (() -> Void)?
+    var onOpenInChatGPT: (() -> Void)?
     var onSplit: (() -> Void)?
     var onSplitBelow: (() -> Void)?
     var onSplitAbove: (() -> Void)?
@@ -337,7 +342,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
             self.prompt.string = "Explain this statement and show the evidence behind it:\n\n\(selection)"
             self.view.window?.makeFirstResponder(self.prompt)
         }
-        sendButton.target = self; sendButton.action = #selector(send); sendButton.bezelStyle = .rounded; sendButton.bezelColor = .controlAccentColor; sendButton.font = Typography.interface
+        sendButton.target = self; sendButton.action = #selector(send)
         stopButton.target = self; stopButton.action = #selector(stop); stopButton.bezelStyle = .inline; stopButton.font = Typography.caption
         attachmentStrip.orientation = .horizontal; attachmentStrip.spacing = 8; attachmentStrip.alignment = .centerY
         attachmentScroll.documentView = attachmentStrip; attachmentScroll.drawsBackground = false
@@ -451,6 +456,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
             item.isEnabled = enabled; item.state = checked ? .on : .off
         }
         add("New Chat", #selector(newChat), key: "n")
+        add("Open in ChatGPT", #selector(openInChatGPT), enabled: session?.chatGPTURL != nil)
         do {
             menu.addItem(.separator())
             add("Split Right", #selector(splitRight), key: "p", enabled: splitButton.isEnabled)
@@ -476,6 +482,10 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         return menu
     }
     @objc private func closeCurrentChat() { onClosePane?() }
+    @objc private func openInChatGPT() {
+        guard session?.chatGPTURL != nil else { return }
+        onOpenInChatGPT?()
+    }
     @objc private func focusChat() { onFocus?(); view.window?.makeFirstResponder(prompt) }
     @objc private func toggleFollowing() {
         if stream.followsLive { stream.pauseLiveActivity() } else { stream.returnToLatest() }
@@ -686,6 +696,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     }
     func display(_ session: Session?, draft: String = "", attachments: [ChatAttachment] = [], deferTranscript: Bool = false) {
         transcriptDeferred = deferTranscript && session != nil
+        keepsParkedTranscript = false
         loadViewIfNeeded(); self.session?.detach(stream); self.session = session
         prompt.string = draft; prompt.needsDisplay = true
         // Undo history belongs to the previous conversation's draft.
@@ -695,13 +706,32 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         if !transcriptDeferred { session?.attach(stream) }
         refresh(); updateHeader()
     }
-    func attachDeferredTranscript() {
-        guard transcriptDeferred else { return }
+    /// Returns true when the pane still shows its chat exactly as it left it.
+    @discardableResult
+    func attachDeferredTranscript() -> Bool {
+        guard transcriptDeferred else { return false }
         transcriptDeferred = false
-        session?.attach(stream)
+        let returning = keepsParkedTranscript
+        keepsParkedTranscript = false
+        let replaced = session?.attach(stream) ?? true
+        if returning {
+            stream.status.stringValue = session?.turn == nil ? "Ready" : "Agent is working"
+            refresh()
+        }
+        return returning && !replaced
+    }
+    /// Keep this pane's views while its project is off screen. The chat is
+    /// released as if the pane had closed, and reattached when it is next seen.
+    func park() {
+        guard let session else { return }
+        if !transcriptDeferred {
+            session.detach(stream)
+            transcriptDeferred = true; keepsParkedTranscript = true
+        }
+        conversation.setWorking(false) { nil }
     }
     func refresh() {
-        sendButton.title = session?.turn == nil ? "Send  ↵" : "Steer  ↵"
+        sendButton.title = session?.turn == nil ? "Send" : "Steer"
         stopButton.isEnabled = session?.turn != nil
         stopButton.isHidden = InterfaceStyle.isBreathe && session?.turn == nil
         conversation.setWorking(session?.turn != nil) { [weak self] in
@@ -733,13 +763,15 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         attachmentStatus.stringValue = values.isEmpty ? "" : "\(values.count) image\(values.count == 1 ? "" : "s") attached"
         attachmentStatus.textColor = FeedPalette.muted
         let motion = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // Only an animated change needs its layout now. Forcing one for every
+        // pane a project opens laid each of them out before it had a size.
+        guard motion else { view.needsLayout = true; return }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = motion ? 0.2 : 0
+            context.duration = 0.2
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
-            context.allowsImplicitAnimation = motion
+            context.allowsImplicitAnimation = true
             view.layoutSubtreeIfNeeded()
         }
-        guard motion else { return }
         if let last = values.last, let tile = attachmentTiles[last.id] { tile.scrollToVisible(tile.bounds) }
         for item in values where !previous.contains(item.id) {
             guard let tile = attachmentTiles[item.id] else { continue }

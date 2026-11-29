@@ -33,6 +33,8 @@ final class Session {
     private var claudeSettings: InferenceSettings?
     private var gemini: GeminiConnection?
     private var geminiExecutable: URL?
+    private var grok: GrokConnection?
+    private var grokExecutable: URL?
     private var local: LocalModelConnection?
     /// Finds and starts local runtimes. Replaced in tests.
     var localModels = LocalModelRegistry.shared
@@ -54,6 +56,38 @@ final class Session {
     var onModels: (([[String: Any]]) -> Void)?
     private(set) var codexModels: [[String: Any]] = []
     private var serviceTierWarning: String?
+    /// A used-up allowance already reported for the running turn. The runtime
+    /// sends it as an error and again as the reason the turn failed.
+    private var reportedTurnError: String?
+    private var usageResetTask: Task<Void, Never>?
+    var recoverCodexUsage: (CodexConnection) async throws -> String? = { client in
+        try await CodexUsageReset.shared.recover { try await client.request($0, $1) }
+    }
+
+    /// Redeem at most one saved reset after a terminal allowance error. Never
+    /// replay the failed turn: it may already have changed files or run tools.
+    func checkUsageReset(after error: [String: Any]) {
+        guard provider == .codex, ready, let client, usageResetTask == nil,
+              error["codexErrorInfo"] as? String == "usageLimitExceeded" ||
+                UsageLimitNotice.matches(error["message"] as? String ?? "") else { return }
+        let generation = connectionGeneration
+        let revision = turnRevision
+        usageResetTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.usageResetTask = nil }
+            do {
+                let message = try await self.recoverCodexUsage(client)
+                guard !Task.isCancelled, self.connectionGeneration == generation, self.provider == .codex else { return }
+                if let message {
+                    self.report(.system, CodexUsageReset.noticePrefix + message)
+                    if self.turnRevision == revision { self.onStatus?(message) }
+                }
+            } catch {
+                guard !Task.isCancelled, self.connectionGeneration == generation, self.provider == .codex else { return }
+                self.report(.system, CodexUsageReset.noticePrefix + "Could not confirm a reset. Check https://chatgpt.com/settings/usage. " + error.localizedDescription)
+            }
+        }
+    }
 
     /// Retry transient discovery failures, then use the fastest advertised tier
     /// without changing the requested model or reasoning effort.
@@ -99,6 +133,17 @@ final class Session {
     private var residentFeed = FeedBuffer()
     private(set) var isHistoryLoaded = false
     private var restoredLocalHistory = false
+    /// Bytes of the protocol log whose outcomes the saved history already holds.
+    /// Later launches read only what was logged after this point.
+    private var protocolRecoveredThrough: UInt64 = 0
+    /// The log's length as this session knows it: its size when first read,
+    /// plus everything this session has written since.
+    private var protocolLength: UInt64?
+    /// False while a long log is still being read off the main thread.
+    private var protocolOutcomesCurrent = false
+    private var protocolRecovery: Task<Void, Never>?
+    /// Logs up to this size are read while opening the chat; longer ones afterwards.
+    private static let inlineProtocolRecoveryLimit: UInt64 = 8 * 1024 * 1024
     private var savedLastActivity: Date?
     private var savedConversationActivity: Date?
     private(set) var lastHistoryAccess = Date()
@@ -109,6 +154,9 @@ final class Session {
         _modify { loadLocalHistory(); yield &residentFeed }
     }
     var history: [StreamRecord] { lastHistoryAccess = Date(); return outbox.decorate(feed.records) }
+    /// The resident records, without counting as a read. Background work such
+    /// as naming chats must not keep an idle chat's history and runtime alive.
+    var residentHistory: [StreamRecord] { outbox.decorate(residentFeed.records) }
     /// Undecorated, so sorting chats doesn't rebuild every transcript.
     var lastActivity: Date? { isHistoryLoaded ? residentFeed.records.last?.time : savedLastActivity }
     /// Startup and connection bookkeeping should not make an old chat look new.
@@ -137,8 +185,18 @@ final class Session {
     private let historyStore: ConversationStore
     /// One serial queue for every session: reopening a folder drains any
     /// pending writes from an earlier instance before reading it.
-    private static let persistenceQueue = DispatchQueue(label: "app.unfold.persistence", qos: .utility)
-    private let persistence = Session.persistenceQueue
+    private static var persistenceQueues: [String: DispatchQueue] = [:]
+    /// One serial queue per conversation folder. Reopening a folder still
+    /// drains an earlier instance's writes before reading it, and one chat's
+    /// large checkpoint no longer holds up opening another.
+    private static func persistenceQueue(for folder: URL) -> DispatchQueue {
+        let key = folder.standardizedFileURL.path
+        if let queue = persistenceQueues[key] { return queue }
+        let queue = DispatchQueue(label: "app.unfold.persistence", qos: .utility)
+        persistenceQueues[key] = queue
+        return queue
+    }
+    private let persistence: DispatchQueue
     private var pendingProtocol = Data()
     private var protocolFlushScheduled = false
     private var intentionalStop = false
@@ -153,11 +211,13 @@ final class Session {
         self.provider = provider; self.forkSource = forkSource
         self.needsHistory = needsHistory
         folder = (storageRoot ?? Self.base).appendingPathComponent(id.uuidString, isDirectory: true)
+        persistence = Self.persistenceQueue(for: folder)
         historyStore = ConversationStore(folder: folder)
         outbox = MessageOutbox(url: folder.appendingPathComponent("outbox.json"))
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if let metadata = restoredMetadata ?? persistence.sync(execute: { ConversationStore.metadata(in: folder, includingActivity: true) }),
            let json = try? JSONSerialization.jsonObject(with: metadata) as? [String: Any] {
+            protocolRecoveredThrough = (json["protocolRecoveredThrough"] as? NSNumber)?.uint64Value ?? 0
             savedLastActivity = (json["lastActivity"] as? Double).map(Date.init(timeIntervalSince1970:))
             savedConversationActivity = (json["lastConversationActivity"] as? Double).map(Date.init(timeIntervalSince1970:))
             sidebarSummary = (json["sidebarSummary"] as? String).flatMap(ChatThreadSummary.clean)
@@ -183,7 +243,7 @@ final class Session {
         guard !isHistoryLoaded else { return }
         isHistoryLoaded = true
         lastHistoryAccess = Date()
-        let store = historyStore, protocolURL = folder.appendingPathComponent("protocol.jsonl")
+        let store = historyStore
         let loaded = persistence.sync { store.load() }
         let cancelled = (try? outbox.removeLegacyRestartPrompts()) ?? []
         feed = FeedBuffer(loaded.filter { record in
@@ -193,23 +253,30 @@ final class Session {
         restoreQueuedRecords()
         // Only completed items are needed to restore outcomes. Skip parsing the
         // (much larger) stream of deltas for every saved chat at launch.
+        var recovered = false
         if !restoredLocalHistory {
-            let completed = persistence.sync { Self.completedItemEvents(at: protocolURL) }
-            restoreFinalResponses(completed)
-            restoreCommandOutcomes(completed)
             restoredLocalHistory = true
+            recovered = recoverProtocolOutcomes()
         }
         // A saved running event does not prove the process survived a crash.
         settleRunningCommands(as: .unknown)
-        if store.needsCheckpoint || feed.records != loaded { save() }
+        if store.needsCheckpoint || recovered || feed.records != loaded { save() }
         if outbox.messages.contains(where: { $0.state == .delivered }) { try? commitDeliveredQueueRecords() }
     }
     static var base: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("UnfoldNative/Sessions", isDirectory: true) }
-    static func restored() -> [Session] {
-        ((try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? []).compactMap { url in
+    var storageRoot: URL { folder.deletingLastPathComponent() }
+    static func restored(from root: URL? = nil) -> [Session] {
+        let root = root ?? base
+        return ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []).compactMap { url in
             autoreleasepool { () -> Session? in
             guard let data = ConversationStore.metadata(in: url, includingActivity: true), let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let raw = json["id"] as? String, let id = UUID(uuidString: raw), let project = json["project"] as? String else { return nil }
-            return Session(project: URL(fileURLWithPath: project), id: id, title: json["title"] as? String ?? "Session", thread: json["thread"] as? String, needsHistory: json["needsHistory"] as? Bool ?? false, provider: AgentProvider(rawValue: json["provider"] as? String ?? "") ?? .codex, forkSource: json["forkSource"] as? String, turnWasInterrupted: json["turnInFlight"] as? Bool ?? legacyTurnInFlight(in: url), deferHistory: true, restoredMetadata: data)
+            let projectURL = URL(fileURLWithPath: project)
+            let thread = json["thread"] as? String
+            let needsHistory = json["needsHistory"] as? Bool ?? false
+            let forkSource = json["forkSource"] as? String
+            let hasStarted = thread != nil || forkSource != nil || needsHistory || json["lastConversationActivity"] != nil
+            guard !shouldHideRestoredSession(project: projectURL, hasStartedConversation: hasStarted) else { return nil }
+            return Session(project: projectURL, id: id, title: json["title"] as? String ?? "Session", thread: thread, storageRoot: root, needsHistory: needsHistory, provider: AgentProvider(rawValue: json["provider"] as? String ?? "") ?? .codex, forkSource: forkSource, turnWasInterrupted: json["turnInFlight"] as? Bool ?? legacyTurnInFlight(in: url), deferHistory: true, restoredMetadata: data)
             }
         }.sorted { $0.lastActivity ?? .distantPast > $1.lastActivity ?? .distantPast }
     }
@@ -231,7 +298,15 @@ final class Session {
         let started = last("started")
         return started >= 0 && started > last("completed")
     }
-    func attach(_ pane: StreamPane) { panes.removeAll { $0.value == nil }; panes.append(PaneReference(value: pane)); pane.projectDirectory = project; pane.replace(history) }
+    /// Returns false when the pane already showed exactly this chat and was left as it is.
+    @discardableResult
+    func attach(_ pane: StreamPane) -> Bool {
+        panes.removeAll { $0.value == nil || $0.value === pane }; panes.append(PaneReference(value: pane)); pane.projectDirectory = project
+        let records = history
+        // A pane returning to a chat it still shows keeps its rows, images and reading position.
+        guard !pane.isShowing(records) else { return false }
+        pane.replace(records); return true
+    }
     func detach(_ pane: StreamPane) { panes.removeAll { $0.value == nil || $0.value === pane } }
 
     /// Visible chats, work in flight, and queued messages always stay resident.
@@ -351,6 +426,12 @@ final class Session {
         meta["lastConversationActivity"] = lastConversationActivity?.timeIntervalSince1970
         meta["sidebarSummary"] = sidebarSummary
         meta["sidebarSummaryFingerprint"] = sidebarSummaryFingerprint
+        // After a turn that ended properly the saved history holds every outcome
+        // logged so far. One cut short keeps its events for the next read.
+        if isHistoryLoaded, turn == nil, finalResponse == nil, !turnWasInterrupted, protocolOutcomesCurrent, let protocolLength {
+            protocolRecoveredThrough = max(protocolRecoveredThrough, protocolLength + UInt64(pendingProtocol.count))
+        }
+        if protocolRecoveredThrough > 0 { meta["protocolRecoveredThrough"] = NSNumber(value: protocolRecoveredThrough) }
         if let settings = storedInferenceSettings {
             meta["inferenceSettings"] = ["model": settings.model, "effort": settings.effort, "tier": settings.tier]
         }
@@ -390,6 +471,7 @@ final class Session {
         protocolFlushScheduled = false
         guard !pendingProtocol.isEmpty else { return }
         let data = pendingProtocol; pendingProtocol = Data()
+        if let length = protocolLength { protocolLength = length + UInt64(data.count) }
         let url = folder.appendingPathComponent("protocol.jsonl")
         persistence.async {
             if !FileManager.default.fileExists(atPath: url.path) {
@@ -401,12 +483,25 @@ final class Session {
         }
     }
 
+    /// Claude's transcript file as it was when this chat last took it in.
+    private var claudeHistoryStamp: ClaudeHistory.Stamp?
+
     func loadClaudeHistory(refresh: Bool = false) async throws {
         guard provider == .claude, needsHistory || refresh, let thread else { return }
         let project = project
-        let records = try await Task.detached { try ClaudeHistory.transcript(thread, project: project) }.value
+        // An unchanged file holds nothing new: skip reading and merging it again.
+        let known = needsHistory ? nil : claudeHistoryStamp
+        let read = try await Task.detached { () -> (records: [StreamRecord], stamp: ClaudeHistory.Stamp?)? in
+            let stamp = ClaudeHistory.stamp(thread, project: project)
+            if let known, stamp == known { return nil }
+            return (try ClaudeHistory.transcript(thread, project: project), stamp)
+        }.value
         try Task.checkCancellation()
-        reconcileHistory(records)
+        guard let read else { return }
+        // A read that arrives during a turn is not merged, so it is not remembered.
+        let merges = turn == nil
+        reconcileHistory(read.records)
+        if merges { claudeHistoryStamp = read.stamp }
     }
 
     func loadHistory(using history: ProjectHistory, refresh: Bool = false) async throws {
@@ -454,7 +549,16 @@ final class Session {
             gemini = connection; geminiExecutable = executable
             intentionalStop = false; ready = true
             onModels?(ModelCatalog.geminiRecords)
-            onStatus?("Gemini CLI ready · account access checked when sending")
+            onStatus?("Gemini ready · account access checked when sending")
+            return
+        }
+        if provider == .grok {
+            let connection = GrokConnection()
+            connection.onEvent = { [weak self] in self?.receive($0) }
+            connection.onSession = { [weak self] in self?.thread = $0; self?.save() }
+            grok = connection; grokExecutable = executable
+            intentionalStop = false; ready = true
+            onStatus?("Grok ready · account access checked when sending")
             return
         }
         if provider == .claude { try await connectClaude(executable); return }
@@ -603,7 +707,7 @@ final class Session {
     func isAuthenticated() async throws -> Bool {
         // Gemini validates its own OAuth/API-key credentials when a turn starts.
         // CLI readiness is deliberately not reported as authenticated.
-        if provider == .gemini { return false }
+        if provider == .gemini || provider == .grok { return false }
         if provider == .local { return true }
         if provider == .claude { return try await ClaudeConnection.isAuthenticated() }
         guard let client = client, ready else { return false }
@@ -627,6 +731,10 @@ final class Session {
             try sendGemini(prompt, attachments: attachments, model: model, queuedID: queuedID)
             return
         }
+        if provider == .grok {
+            try sendGrok(prompt, attachments: attachments, model: model, effort: effort, queuedID: queuedID)
+            return
+        }
         if provider == .claude {
             try await sendClaude(prompt, attachments: attachments, model: model, effort: effort, tier: tier, queuedID: queuedID)
             return
@@ -636,6 +744,9 @@ final class Session {
             return
         }
         guard let client = client, ready else { throw CodexConnection.error("Connect Codex first.") }
+        await usageResetTask?.value
+        try Task.checkCancellation()
+        guard self.client === client, ready else { throw CodexConnection.error("Connect Codex first.") }
         let input = try Self.messageInput(prompt, attachments: attachments)
         let saved = inferenceSettings
         let requested = InferenceSettings(model: model ?? saved.model, effort: effort ?? saved.effort, tier: tier ?? saved.tier)
@@ -678,7 +789,12 @@ final class Session {
             params["summary"] = "auto"
             params.merge(settings.turnParameters) { _, value in value }
             let revision = turnRevision
-            let result = try await client.request("turn/start", params)
+            let result: [String: Any]
+            do { result = try await client.request("turn/start", params) }
+            catch {
+                checkUsageReset(after: ["message": error.localizedDescription])
+                throw error
+            }
             // A completion notification can arrive before the request reply.
             // Never resurrect that finished turn from its delayed acknowledgement.
             if revision == turnRevision { turn = (result["turn"] as? [String: Any])?["id"] as? String }
@@ -733,8 +849,33 @@ final class Session {
         }
         save()
     }
+    private func sendGrok(_ prompt: String, attachments: [ChatAttachment], model: String?, effort: String?, queuedID: UUID?) throws {
+        guard ready, let grok, let executable = grokExecutable else { throw CodexConnection.error("Connect the Grok CLI first.") }
+        guard turn == nil else { throw CodexConnection.error("Wait for Grok to finish, or stop the current turn.") }
+        let settings = InferenceSettings(model: model ?? inferenceSettings.model, effort: effort ?? inferenceSettings.effort, tier: "default")
+        do {
+            try grok.send(prompt, attachments: attachments, executable: executable, project: project,
+                          model: settings.model, effort: settings.effort, resume: thread) {
+                if let queuedID { try self.markQueueSubmitting(queuedID, baseline: nil) }
+            }
+        } catch {
+            if let queuedID { try? outbox.update(queuedID, state: .queued) }
+            throw error
+        }
+        if queuedID == nil { setInferenceSettings(settings) }
+        if title == "New chat" { title = String((prompt.isEmpty ? attachments.first?.name ?? "Image chat" : prompt).prefix(50)) }
+        if queuedID == nil {
+            if !prompt.isEmpty { report(.user, prompt) }
+            for attachment in attachments { report(.user, Self.pretty(["type": "local_image", "path": attachment.path, "name": attachment.name])) }
+        }
+        save()
+    }
 
     func interrupt() async throws {
+        if provider == .grok {
+            guard let grok, turn != nil else { throw CodexConnection.error("No active turn.") }
+            grok.interrupt(); return
+        }
         if provider == .gemini {
             guard let gemini, turn != nil else { throw CodexConnection.error("No active turn.") }
             gemini.interrupt(); return
@@ -776,17 +917,20 @@ final class Session {
         if provider == .gemini {
             throw CodexConnection.error("Gemini CLI does not support forking here yet. Start a new Gemini chat instead.")
         }
+        if provider == .grok {
+            throw CodexConnection.error("Grok does not support forking here yet. Start a new Grok chat instead.")
+        }
         if provider == .local {
             guard turn == nil else { throw CodexConnection.error("Finish or stop the local model's turn before forking.") }
             // The fork rebuilds its context from this copied history on first send.
-            let session = Session(project: project, title: title + " · fork", provider: .local)
+            let session = Session(project: project, title: title + " · fork", storageRoot: storageRoot, provider: .local)
             session.setInferenceSettings(inferenceSettings)
             session.reconcileHistory(history)
             return session
         }
         if provider == .claude {
             guard let thread, turn == nil else { throw CodexConnection.error("Finish the active Claude turn before forking.") }
-            let session = Session(project: project, title: title + " · fork", provider: .claude, forkSource: thread)
+            let session = Session(project: project, title: title + " · fork", storageRoot: storageRoot, provider: .claude, forkSource: thread)
             session.setInferenceSettings(inferenceSettings)
             session.reconcileHistory(history)
             return session
@@ -794,7 +938,7 @@ final class Session {
         guard let client = client, let thread = thread, turn == nil else { throw CodexConnection.error("Finish or interrupt an active turn before forking.") }
         let result = try await client.request("thread/fork", ["threadId": thread])
         guard let newID = (result["thread"] as? [String: Any])?["id"] as? String else { throw CodexConnection.error("The runtime did not return a fork.") }
-        let session = Session(project: project, title: title + " · fork", thread: newID)
+        let session = Session(project: project, title: title + " · fork", thread: newID, storageRoot: storageRoot)
         session.setInferenceSettings(inferenceSettings)
         session.reconcileHistory(history)
         session.report(.system, "Forked from \(thread). The runtime copied context; the original local feed remains intact."); return session
@@ -832,17 +976,20 @@ final class Session {
 
     func stop() {
         intentionalStop = true; connectionGeneration = UUID()
+        usageResetTask?.cancel()
         turnWasInterrupted = turnWasInterrupted || turn != nil
-        stopMessageQueue(); historyLoad?.cancel(); if isHistoryLoaded { save() }; flushProtocol(); persistence.sync {}
+        stopMessageQueue(); historyLoad?.cancel(); protocolRecovery?.cancel(); if isHistoryLoaded { save() }; flushProtocol(); persistence.sync {}
         client?.stop(terminateRuntime: !turnWasInterrupted)
-        claude?.stop(); gemini?.stop(); local?.stop(); ready = false; turn = nil
+        claude?.stop(); gemini?.stop(); grok?.stop(); local?.stop(); ready = false; turn = nil
     }
     func disconnectForAccessChange(to mode: AccessMode) {
         connectionGeneration = UUID(); turnWasInterrupted = false
+        usageResetTask?.cancel()
         reconnectRequested = false; reconnectTask?.cancel(); reconnectTask = nil
         let runtime = client; client = nil; ready = false; turn = nil
         runtime?.stop(terminateRuntime: true); claude?.stop(); claude = nil; local?.stop(); resolveAllRequests()
         gemini?.stop(); gemini = nil
+        grok?.stop(); grok = nil
         settleRunningCommands(as: .interrupted)
         report(.system, "Access changed to \(mode.label). The \(provider.label) runtime was stopped. Existing file changes and independent background processes are not undone.")
         onStatus?(mode.label + " · disconnected")
@@ -896,7 +1043,7 @@ final class Session {
         case "turn/diff/updated": report(.change, p["diff"] as? String ?? Self.pretty(p), language: "diff")
         case "turn/started":
             turnRevision += 1; turnWasInterrupted = false
-            turnHadActivity = false
+            turnHadActivity = false; reportedTurnError = nil
             finalResponse = nil; streamed.removeAll(); turn = (p["turn"] as? [String: Any])?["id"] as? String; onStatus?("Agent is working")
             // Record the running turn now, so a quit or crash can resume it.
             save()
@@ -911,7 +1058,8 @@ final class Session {
             let retried = retryDroppedTurn(status: status, error: errorText)
             onStatus?(status == "completed" ? "Ready" : retried != nil ? "Connection dropped · resending" : "Turn \(status)")
             // Say why once; later attempts only update the queued bubble.
-            if let errorText, retried != false { report(.error, errorText) }
+            if let errorText, retried != false, errorText != reportedTurnError { report(.error, errorText) }
+            reportedTurnError = nil
             if retried == true { report(.system, "The connection dropped before a reply. ThoughtStream will keep resending this message until it goes through.") }
             if status == "completed" {
                 if let items = turnData["items"] as? [[String: Any]],
@@ -926,6 +1074,9 @@ final class Session {
                 }
             } else if retried == nil { report(.system, "Turn \(status).") }
             finalResponse = nil; save(); flushProtocol()
+            if status == "failed", let error = turnData["error"] as? [String: Any] {
+                checkUsageReset(after: error)
+            }
             // A resend is paced by its own timer rather than fired at once.
             if retried == nil { resumeMessageQueue() }
         case "account/login/completed": report(.system, Self.pretty(p)); onStatus?((p["success"] as? Bool) == true ? "Codex connected" : "Sign-in failed")
@@ -937,7 +1088,13 @@ final class Session {
                 serviceTierWarning = "Codex could not apply your requested speed. Retry after availability refreshes, or choose another speed.\n\n" + message
                 report(.error, serviceTierWarning!)
             } else { report(.system, message) }
-        case "error": report(.error, Self.pretty(p))
+        case "error":
+            // A used-up allowance is said once and in words, so the conversation
+            // can show it. Other runtime errors keep their full detail.
+            if let message = (p["error"] as? [String: Any])?["message"] as? String, UsageLimitNotice.matches(message) {
+                if message != reportedTurnError { report(.error, message) }
+                reportedTurnError = message
+            } else { report(.error, Self.pretty(p)) }
         case "account/updated": onStatus?(p["authMode"] as? String == "chatgpt" ? "ChatGPT connected" : "Sign in to ChatGPT")
         case "remoteControl/status/changed", "thread/tokenUsage/updated", "account/rateLimits/updated", "thread/status/changed", "thread/started", "model/rerouted", "item/reasoning/summaryPartAdded": break
         default:
@@ -945,26 +1102,87 @@ final class Session {
             if !method.isEmpty && !method.hasPrefix("codex/event/") { report(.system, method + "\n" + Self.pretty(p)) }
         }
     }
-    private nonisolated static func completedItemEvents(at url: URL) -> [[String: Any]] {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return [] }
+    /// Bring the saved history up to date with outcomes the protocol log holds
+    /// but the journal missed: a final answer whose turn never completed, or a
+    /// command recorded by an older build. Returns true when the log was read.
+    private func recoverProtocolOutcomes() -> Bool {
+        let url = folder.appendingPathComponent("protocol.jsonl")
+        let size = persistence.sync { UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+        protocolLength = size
+        // A shorter log than the mark is a different log: read it from the start.
+        let start = protocolRecoveredThrough <= size ? protocolRecoveredThrough : 0
+        guard size > start else { protocolOutcomesCurrent = true; return false }
+        guard size - start > Self.inlineProtocolRecoveryLimit else {
+            let completed = persistence.sync { Self.completedItemEvents(at: url, from: start, to: size) }
+            restoreFinalResponses(completed)
+            restoreCommandOutcomes(completed)
+            protocolOutcomesCurrent = true
+            return true
+        }
+        // A long log takes seconds to read. The chat opens as it was saved and
+        // is corrected when the read finishes, without holding up the window.
+        protocolRecovery = Task.detached(priority: .utility) { [weak self] in
+            let completed = Self.completedItemEvents(at: url, from: start, to: size)
+            guard !Task.isCancelled else { return }
+            await self?.finishProtocolRecovery(completed)
+        }
+        return false
+    }
+    private func finishProtocolRecovery(_ completed: [[String: Any]]) {
+        protocolRecovery = nil
+        // A chat released in the meantime reads its log again when next opened.
+        guard isHistoryLoaded else { restoredLocalHistory = false; return }
+        let before = residentFeed.records
+        restoreFinalResponses(completed)
+        restoreCommandOutcomes(completed)
+        protocolOutcomesCurrent = true
+        if residentFeed.records != before {
+            let decorated = history
+            panes.forEach { $0.value?.replace(decorated) }
+        }
+        save()
+    }
+    /// Completed answers and commands logged in a byte range, read in bounded
+    /// pieces: a protocol log can run to gigabytes.
+    private nonisolated static func completedItemEvents(at url: URL, from start: UInt64 = 0, to end: UInt64? = nil) -> [[String: Any]] {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        if start > 0, (try? handle.seek(toOffset: start)) == nil { return [] }
         let marker = Data("item/completed".utf8)
         let escapedMarker = Data("item\\/completed".utf8)
         let answer = Data("\"agentMessage\"".utf8), command = Data("\"commandExecution\"".utf8)
-        return data.split(separator: 10).compactMap { line in
+        var events: [[String: Any]] = []
+        func consider(_ line: Data) {
             guard line.range(of: marker) != nil || line.range(of: escapedMarker) != nil,
-                  line.range(of: answer) != nil || line.range(of: command) != nil else { return nil }
-            return autoreleasepool {
-                guard let event = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  line.range(of: answer) != nil || line.range(of: command) != nil else { return }
+            autoreleasepool {
+                guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
                       let params = event["params"] as? [String: Any], let item = params["item"] as? [String: Any],
-                      let type = item["type"] as? String, ["agentMessage", "commandExecution"].contains(type) else { return nil }
+                      let type = item["type"] as? String, ["agentMessage", "commandExecution"].contains(type) else { return }
                 // Recovery needs final prose and command status, never tool
                 // images, aggregated output, or the full protocol envelope.
                 let keys = type == "agentMessage" ? ["id", "type", "phase", "text"] :
                     ["id", "type", "command", "cwd", "exitCode", "durationMs", "status"]
                 let summary = item.filter { keys.contains($0.key) }
-                return ["method": "item/completed", "params": ["item": summary]]
+                events.append(["method": "item/completed", "params": ["item": summary]])
             }
         }
+        var remaining = end.map { $0 > start ? $0 - start : 0 }
+        var partial = Data()
+        while remaining != 0, !Task.isCancelled {
+            let wanted = Int(min(remaining ?? UInt64(4 << 20), UInt64(4 << 20)))
+            guard let chunk = autoreleasepool(invoking: { try? handle.read(upToCount: wanted) }), !chunk.isEmpty else { break }
+            if let left = remaining { remaining = left - UInt64(chunk.count) }
+            var lineStart = chunk.startIndex
+            while let newline = chunk[lineStart...].firstIndex(of: 10) {
+                if partial.isEmpty { consider(chunk.subdata(in: lineStart..<newline)) }
+                else { partial.append(chunk[lineStart..<newline]); consider(partial); partial = Data() }
+                lineStart = chunk.index(after: newline)
+            }
+            if lineStart < chunk.endIndex { partial.append(chunk[lineStart...]) }
+        }
+        if !partial.isEmpty { consider(partial) }
+        return events
     }
     /// The full protocol log, read from disk on demand rather than kept for every chat.
     func protocolSnapshot() -> [[String: Any]] {
@@ -1053,11 +1271,11 @@ final class Session {
         let id = p["itemId"] as? String ?? "", value = p["delta"] as? String ?? ""
         streamed[id, default: ""] += value; report(kind, value, item: id, delta: true)
     }
-    static func pretty(_ value: Any) -> String {
+    nonisolated static func pretty(_ value: Any) -> String {
         guard JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) else { return String(describing: value) }
         return String(decoding: data, as: UTF8.self)
     }
-    static func redact(_ value: Any, key: String = "") -> Any {
+    nonisolated static func redact(_ value: Any, key: String = "") -> Any {
         if ["access_token", "refresh_token", "id_token", "authorization", "api_key", "apikey", "password", "accesstoken", "refreshtoken", "idtoken", "authurl"].contains(key.lowercased()) { return "[REDACTED]" }
         if let dict = value as? [String: Any] { return dict.reduce(into: [String: Any]()) { $0[$1.key] = redact($1.value, key: $1.key) } }
         if let array = value as? [Any] { return array.map { redact($0) } }
@@ -1069,5 +1287,5 @@ final class Session {
         }
         return value
     }
-    private static let secretPattern = try! NSRegularExpression(pattern: "\\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}|Bearer [A-Za-z0-9._~-]+")
+    nonisolated private static let secretPattern = try! NSRegularExpression(pattern: "\\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}|Bearer [A-Za-z0-9._~-]+")
 }

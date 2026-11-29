@@ -123,6 +123,7 @@ enum ChatThreadSummary {
                 for key in ["OPENAI_API_KEY", CodexConnection.execAPIKeyVariable, ClaudeConnection.apiKeyVariable, "CLAUDECODE"] {
                     environment.removeValue(forKey: key)
                 }
+                GeminiConnection.stripNestedSessionEnvironment(from: &environment)
                 if provider == .codex, let apiKey { environment[CodexConnection.execAPIKeyVariable] = apiKey }
                 task.environment = provider == .claude
                     ? ClaudeConnection.environment(for: apiKey, inheriting: environment)
@@ -181,7 +182,7 @@ final class ChatThreadSummaryCoordinator {
                     try Task.checkCancellation()
                     guard let clean = ChatThreadSummary.clean(label) else { throw CancellationError() }
                     guard self.sessions.contains(where: { $0 === session }), session.isHistoryLoaded, session.outbox.messages.isEmpty,
-                          ChatThreadSummary.input(session.history, provider: session.provider) == input else { continue }
+                          ChatThreadSummary.input(session.residentHistory, provider: session.provider) == input else { continue }
                     session.sidebarSummary = clean; session.sidebarSummaryFingerprint = input.fingerprint
                     session.save(); updated()
                 } catch {
@@ -193,7 +194,7 @@ final class ChatThreadSummaryCoordinator {
 
     private func next() -> (Session, ChatThreadSummary.Input)? {
         for session in sessions where session.isHistoryLoaded && !session.needsHistory && session.outbox.messages.isEmpty {
-            guard let input = ChatThreadSummary.input(session.history, provider: session.provider),
+            guard let input = ChatThreadSummary.input(session.residentHistory, provider: session.provider),
                   session.sidebarSummaryFingerprint != input.fingerprint else { continue }
             if let failure = failed[session.id], failure.0 == input.fingerprint, Date().timeIntervalSince(failure.1) < 300 { continue }
             return (session, input)

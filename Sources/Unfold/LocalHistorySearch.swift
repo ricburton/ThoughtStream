@@ -261,6 +261,8 @@ extension LocalHistorySearch {
             guard let data = ConversationStore.snapshot(in: url)?.metadata ?? (try? Data(contentsOf: url.appendingPathComponent("session.json"))),
                   let meta = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let project = meta["project"] as? String else { return nil }
             let records = ConversationStore(folder: url).load()
+            guard records.contains(where: { ["You", "Agent"].contains($0.kind) }),
+                  !Session.isSystemTemporaryDirectory(URL(fileURLWithPath: project)) else { return nil }
             return Document(source: url.path, sessionID: meta["id"] as? String, thread: meta["thread"] as? String, provider: meta["provider"] as? String ?? "codex", project: project, title: meta["title"] as? String ?? "Previous chat", updated: records.last?.time ?? .distantPast, records: records)
         }
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
@@ -306,7 +308,8 @@ extension LocalHistorySearch {
                 updated = max(updated, time)
             }
         }
-        guard let project, !records.isEmpty else { return nil }
+        guard let project, !records.isEmpty,
+              !Session.isSystemTemporaryDirectory(URL(fileURLWithPath: project)) else { return nil }
         title = title ?? records.first(where: { $0.kind == StreamKind.user.rawValue }).map { String($0.text.prefix(100)) } ?? "Previous chat"
         return Document(source: url.path, thread: thread, provider: format == .claude ? "claude" : "codex", project: project, title: title!, updated: names[thread]?.updated ?? updated, records: records)
     }

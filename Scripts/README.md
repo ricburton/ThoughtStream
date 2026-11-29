@@ -33,6 +33,7 @@ installer with launchd `KeepAlive`.
 | Rebuild offline, install and restart | `bash Build-and-Open.command --offline` | Uses local files and cached tools, disables Swift dependency updates/resolution, and refuses missing downloads or iCloud placeholders. Add `--no-open` to only build. |
 | Install an already built app | `python3 Scripts/Install-and-Restart.py "$HOME/Library/Caches/UnfoldNative/Build/ThoughtStream.app"` | Verifies, installs and restarts; does not compile. Retains a timestamped previous app. |
 | Package for another Mac | `python3 Scripts/Package-For-Friend.py` | Isolated Apple Silicon build, signed app, ZIP, checksum and manifest under a dated `~/Downloads/ThoughtStream-Friend-Release-…` folder; no installation or launch. |
+| Prepare a WORKING app | `python3 Scripts/Build-Working.py --source-app "/path/to/ThoughtStream Beta.app" --output-app "/private/build/ThoughtStream WORKING.app"` | Rebrands and signs an assembled app with the blue icon. The output must be a new path outside Applications; no shared build, installation or launch. |
 
 Building needs macOS 14+, Apple's Swift toolchain, and standard macOS command-line
 tools. Check the selected toolchain with `xcode-select -p` and `xcrun swift

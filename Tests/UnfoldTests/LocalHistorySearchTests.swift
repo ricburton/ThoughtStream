@@ -174,4 +174,28 @@ final class LocalHistorySearchTests: XCTestCase {
         XCTAssertNil(session.client)
         session.stop()
     }
+    func testSearchSkipsEmptyDraftsAndSystemTemporaryProjects() async throws {
+        let (base, roots) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
+        func writeSession(project: String, title: String, records: [StreamRecord]) throws {
+            let id = UUID()
+            let folder = roots.sessions.appendingPathComponent(id.uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let meta = try JSONSerialization.data(withJSONObject: ["id": id.uuidString, "project": project, "title": title, "provider": "codex"])
+            try ConversationStore(folder: folder).save(metadata: meta, records: records)
+        }
+        try writeSession(project: "/Users/example/HomeCam", title: "Empty draft", records: [])
+        try writeSession(project: "/Users/example/HomeCam", title: "Diagnostic only", records: [StreamRecord(kind: "Session", text: "Connected zircoDiagnostic")])
+        try writeSession(project: base.appendingPathComponent(UUID().uuidString).path, title: "Leaked test", records: [StreamRecord(kind: "You", text: "Leaked quartzTempMessage")])
+        try writeSession(project: "/Users/example/HomeCam", title: "Real chat", records: [StreamRecord(kind: "You", text: "Real emeraldMessage")])
+        let engine = LocalHistorySearch(roots: roots)
+        try await engine.refresh()
+        let emptyResult = try await engine.search("Empty draft")
+        let diagnosticResult = try await engine.search("zircoDiagnostic")
+        let tempResult = try await engine.search("quartzTempMessage")
+        let realResult = try await engine.search("emeraldMessage")
+        XCTAssertTrue(emptyResult.isEmpty)
+        XCTAssertTrue(diagnosticResult.isEmpty)
+        XCTAssertTrue(tempResult.isEmpty)
+        XCTAssertEqual(realResult.count, 1)
+    }
 }

@@ -163,15 +163,18 @@ final class FeedHighlightsView: NSView, NSTableViewDataSource, NSTableViewDelega
     private var selectedID: String?
     private var followsLatest = true
     private var clockTimer: Timer?
+    private var measuredWidth: CGFloat = 0
+    private var measuredStyle = InterfaceStyle.current
     var onJump: ((FeedHighlight) -> Void)?
     override init(frame: NSRect) {
         super.init(frame: frame)
+        NotificationCenter.default.addObserver(self, selector: #selector(interfaceStyleChanged), name: InterfaceStyle.didChange, object: nil)
         let title = NSTextField(labelWithString: "Overview")
         title.font = Typography.section; title.textColor = FeedPalette.muted
         let header = NSStackView(views: [title, NSView()]); header.orientation = .horizontal; header.spacing = 4
         table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("highlight")))
         table.headerView = nil; table.rowHeight = 66; table.style = .plain
-        table.intercellSpacing = NSSize(width: 0, height: 3); table.backgroundColor = .clear
+        table.intercellSpacing = NSSize(width: 0, height: 8); table.backgroundColor = .clear
         table.focusRingType = .default; table.dataSource = self; table.delegate = self
         table.target = self; table.action = #selector(jumpSelected)
         table.setAccessibilityLabel("Overview: reasoning, created code and output highlighted, followed chronologically with supporting activity")
@@ -182,11 +185,15 @@ final class FeedHighlightsView: NSView, NSTableViewDataSource, NSTableViewDelega
         scroll.contentView.layer?.masksToBounds = true
         for child in [header, scroll] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
         NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PaneSpacing.textInset + 8), header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PaneSpacing.textInset), header.topAnchor.constraint(equalTo: topAnchor, constant: 8), header.heightAnchor.constraint(equalToConstant: 22),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PaneSpacing.textInset + FeedOverviewLayout.inset), header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PaneSpacing.textInset), header.topAnchor.constraint(equalTo: topAnchor, constant: 12), header.heightAnchor.constraint(equalToConstant: 22),
             scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: PaneSpacing.gap), scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PaneSpacing.textInset), scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PaneSpacing.textInset), scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -PaneSpacing.textInset)
         ])
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
+    @objc private func interfaceStyleChanged() {
+        InterfaceTypography.apply(to: self)
+        needsLayout = true
+    }
     func reset() {
         scrollMotion.cancel()
         clockTimer?.invalidate(); clockTimer = nil
@@ -202,7 +209,8 @@ final class FeedHighlightsView: NSView, NSTableViewDataSource, NSTableViewDelega
         let topID = previous.indices.contains(oldTop) ? previous[oldTop].id : nil
         let topOffset = oldTop >= 0 ? viewport.y - table.rect(ofRow: oldTop).minY : 0
         let changes = entries.map(\.id).difference(from: previous.map(\.id))
-        let oldHeights = previous.reduce(into: [String: CGFloat]()) { $0[$1.id] = $1.overviewHeight }
+        let width = table.bounds.width
+        let oldHeights = previous.reduce(into: [String: CGFloat]()) { $0[$1.id] = FeedOverviewCell.height(for: $1, width: width) }
         self.entries = entries
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0; context.allowsImplicitAnimation = false
@@ -217,18 +225,18 @@ final class FeedHighlightsView: NSView, NSTableViewDataSource, NSTableViewDelega
             if !removed.isEmpty { table.removeRows(at: removed, withAnimation: []) }
             if !inserted.isEmpty { table.insertRows(at: inserted, withAnimation: []) }
             table.endUpdates()
-            var restyled = IndexSet()
+            var restyled = IndexSet(), resized = IndexSet()
             for (index, entry) in entries.enumerated() where !inserted.contains(index) {
                 if let cell = table.view(atColumn: 0, row: index, makeIfNecessary: false) as? FeedOverviewCell,
                    !cell.update(entry) { restyled.insert(index) }
-                else if let oldHeight = oldHeights[entry.id], oldHeight != entry.overviewHeight {
-                    restyled.insert(index)
+                if let oldHeight = oldHeights[entry.id], oldHeight != FeedOverviewCell.height(for: entry, width: width) {
+                    resized.insert(index)
                 }
             }
             if !restyled.isEmpty {
                 table.reloadData(forRowIndexes: restyled, columnIndexes: IndexSet(integer: 0))
-                table.noteHeightOfRows(withIndexesChanged: restyled)
             }
+            if !resized.isEmpty { table.noteHeightOfRows(withIndexesChanged: resized) }
             table.layoutSubtreeIfNeeded()
             if !followsLatest, let topID, let row = entries.firstIndex(where: { $0.id == topID }) {
                 scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, table.rect(ofRow: row).minY + topOffset)))
@@ -258,6 +266,21 @@ final class FeedHighlightsView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
     override func layout() {
         super.layout()
+        let width = table.bounds.width
+        if width > 0, abs(width - measuredWidth) > 0.5 || measuredStyle != InterfaceStyle.current {
+            let viewport = scroll.contentView.bounds.origin
+            let topRow = table.row(at: NSPoint(x: 1, y: viewport.y))
+            let topOffset = topRow >= 0 ? viewport.y - table.rect(ofRow: topRow).minY : 0
+            measuredWidth = width
+            measuredStyle = InterfaceStyle.current
+            table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: entries.indices))
+            table.layoutSubtreeIfNeeded()
+            if !followsLatest, entries.indices.contains(topRow) {
+                let row = table.rect(ofRow: topRow)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, row.minY + min(topOffset, row.height - 1))))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
         if followsLatest { scrollToLatest() }
     }
     private func scrollToLatest() {
@@ -278,7 +301,9 @@ final class FeedHighlightsView: NSView, NSTableViewDataSource, NSTableViewDelega
         if selectedID != entries[index].id { selectedID = entries[index].id; table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false) }
     }
     func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
-    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { entries[row].overviewHeight }
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        FeedOverviewCell.height(for: entries[row], width: tableView.bounds.width)
+    }
     func markFocused(_ entry: FeedHighlight) {
         guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
         guard selectedID != entry.id || table.selectedRow != index else { return }
@@ -301,24 +326,5 @@ final class FeedHighlightsView: NSView, NSTableViewDataSource, NSTableViewDelega
         guard entries.indices.contains(table.selectedRow) else { return }
         followsLatest = false
         let entry = entries[table.selectedRow]; selectedID = entry.id; onJump?(entry)
-    }
-}
-
-@MainActor
-final class FeedTypeBadge: NSView {
-    private let ink: NSColor
-    init(kind: String, prominent: Bool = true) {
-        ink = !prominent ? FeedPalette.muted : ["New code", "Created code", "Generated code", "Created output", "File changes", "Project changes"].contains(kind) ? FeedPalette.green : kind == "Reasoning" ? FeedPalette.purple : kind == "Error" ? FeedPalette.red : ["JSON", "HTML", "Code", "Python"].contains(kind) ? FeedPalette.blue : FeedPalette.muted
-        super.init(frame: .zero)
-        let title = NSTextField(labelWithString: kind == "You" ? "Prompt" : kind == "Command" ? "Shell" : kind)
-        title.font = Typography.badge; title.textColor = ink
-        title.translatesAutoresizingMaskIntoConstraints = false; addSubview(title)
-        NSLayoutConstraint.activate([title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5), title.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5), title.centerYAnchor.constraint(equalTo: centerYAnchor)])
-        setAccessibilityLabel(kind)
-    }
-    required init?(coder: NSCoder) { fatalError("Not implemented") }
-    override func draw(_ dirtyRect: NSRect) {
-        ink.withAlphaComponent(0.09).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
     }
 }

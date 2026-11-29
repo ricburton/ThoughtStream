@@ -1,0 +1,1001 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ThoughtStream — Live / Built / Checked-In</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --panel-2: #171e2c;
+    --border: #242e42;
+    --border-bright: #33425f;
+    --text: #e6ecf5;
+    --muted: #8b9bb4;
+    --dim: #5d6c85;
+    --green: #34d399;
+    --green-bg: rgba(52, 211, 153, 0.12);
+    --blue: #60a5fa;
+    --blue-bg: rgba(96, 165, 250, 0.13);
+    --amber: #fbbf24;
+    --amber-bg: rgba(251, 191, 36, 0.13);
+    --red: #f87171;
+    --red-bg: rgba(248, 113, 113, 0.13);
+    --purple: #c084fc;
+    --purple-bg: rgba(192, 132, 252, 0.13);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+
+  .wrap {
+    max-width: 1420px;
+    margin: 0 auto;
+    padding: 20px 24px 48px;
+  }
+
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .title-block h1 {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .title-block .subtitle {
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+
+  .pulse-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.6);
+    animation: pulse 2s infinite;
+    display: inline-block;
+  }
+  .pulse-dot.paused { background: var(--amber); animation: none; }
+  .pulse-dot.error { background: var(--red); animation: none; }
+
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
+    70% { box-shadow: 0 0 0 8px rgba(52, 211, 153, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .btn {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .btn:hover { border-color: var(--border-bright); background: #1d2638; }
+  .btn.active { border-color: var(--blue); color: var(--blue); }
+
+  .timestamp {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    padding: 0 4px;
+  }
+
+  /* Alerts */
+  .alerts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+
+  .alert {
+    padding: 10px 13px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+  }
+  .alert.danger { border-color: rgba(248, 113, 113, 0.45); background: rgba(248, 113, 113, 0.08); }
+  .alert.warn { border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.07); }
+  .alert.info { border-color: rgba(96, 165, 250, 0.35); background: rgba(96, 165, 250, 0.07); }
+
+  .alert-badge {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 2px 6px;
+    border-radius: 5px;
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+  .alert.danger .alert-badge { background: var(--red-bg); color: var(--red); }
+  .alert.warn .alert-badge { background: var(--amber-bg); color: var(--amber); }
+  .alert.info .alert-badge { background: var(--blue-bg); color: var(--blue); }
+
+  .alert-title { font-weight: 600; font-size: 13px; }
+  .alert-detail { color: var(--muted); font-size: 11.8px; margin-top: 2px; word-break: break-word; }
+
+  /* Visual Pipeline Map */
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .card-title {
+    font-size: 14px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .card-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .pipeline {
+    display: grid;
+    grid-template-columns: 1fr 28px 1fr 28px 1fr 28px 1fr;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  @media (max-width: 1020px) {
+    .pipeline {
+      grid-template-columns: 1fr;
+    }
+    .pipe-arrow {
+      transform: rotate(90deg);
+      height: 22px;
+    }
+  }
+
+  .stage {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .stage.stage-checked { border-top: 3px solid var(--purple); }
+  .stage.stage-working { border-top: 3px solid var(--amber); }
+  .stage.stage-built   { border-top: 3px solid var(--blue); }
+  .stage.stage-live    { border-top: 3px solid var(--green); }
+
+  .stage-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .stage-metric {
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+
+  .stage-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+  }
+
+  .mini-item {
+    background: rgba(11, 14, 20, 0.65);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 8px;
+  }
+  .mini-item.is-live { border-color: rgba(52, 211, 153, 0.45); }
+  .mini-item.is-orphan { border-color: rgba(248, 113, 113, 0.5); background: rgba(248, 113, 113, 0.07); }
+  .mini-item.is-stale { border-color: rgba(251, 191, 36, 0.4); }
+
+  .mini-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+  }
+  .mini-meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pipe-arrow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--dim);
+    font-size: 18px;
+    user-select: none;
+  }
+
+  /* Grid layout for lower sections */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 1080px) {
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+
+  /* Pills / Badges */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .pill-green  { background: var(--green-bg);  color: var(--green); }
+  .pill-blue   { background: var(--blue-bg);   color: var(--blue); }
+  .pill-amber  { background: var(--amber-bg);  color: var(--amber); }
+  .pill-red    { background: var(--red-bg);    color: var(--red); }
+  .pill-purple { background: var(--purple-bg); color: var(--purple); }
+  .pill-muted  { background: rgba(139, 155, 180, 0.14); color: var(--muted); }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  th {
+    text-align: left;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  td {
+    padding: 9px 10px;
+    border-bottom: 1px solid rgba(36, 46, 66, 0.65);
+    vertical-align: top;
+  }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); }
+  .small { font-size: 11.5px; }
+
+  /* Tabs */
+  .tabs {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .tab {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  .tab.active {
+    background: var(--blue-bg);
+    color: var(--blue);
+    border-color: rgba(96, 165, 250, 0.5);
+  }
+
+  .file-list {
+    max-height: 360px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .file-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 9px;
+    border-radius: 6px;
+    background: rgba(11, 14, 20, 0.55);
+    border: 1px solid rgba(36, 46, 66, 0.7);
+    font-family: var(--mono);
+    font-size: 11.8px;
+  }
+  .file-row.hot {
+    border-color: rgba(251, 191, 36, 0.45);
+    background: rgba(251, 191, 36, 0.06);
+  }
+  .file-path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .diff-stat {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+    font-size: 11px;
+  }
+  .add { color: var(--green); }
+  .del { color: var(--red); }
+
+  .commit-row {
+    display: flex;
+    gap: 10px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(11, 14, 20, 0.55);
+    border: 1px solid rgba(36, 46, 66, 0.6);
+    font-size: 12px;
+    align-items: baseline;
+  }
+  .commit-sha {
+    font-family: var(--mono);
+    color: var(--purple);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .section-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin: 12px 0 6px;
+  }
+  .section-label:first-child { margin-top: 0; }
+
+  .search-input {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 12px;
+    font-family: var(--mono);
+    width: 210px;
+  }
+  .search-input:focus { outline: none; border-color: var(--blue); }
+
+  .empty {
+    color: var(--dim);
+    font-style: italic;
+    font-size: 12px;
+    padding: 8px 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-block">
+      <h1>
+        <span id="statusDot" class="pulse-dot"></span>
+        ThoughtStream Radar
+        <span class="pill pill-muted">Read-Only</span>
+      </h1>
+      <div class="subtitle" id="repoPath">Loading repository state…</div>
+    </div>
+    <div class="controls">
+      <span class="timestamp" id="lastUpdated">—</span>
+      <button class="btn active" id="autoBtn" type="button">Auto-refresh: 5s</button>
+      <button class="btn" id="refreshBtn" type="button">Refresh now</button>
+    </div>
+  </header>
+
+  <div id="alerts" class="alerts"></div>
+
+  <!-- 4-Stage Pipeline Overview -->
+  <section class="card">
+    <div class="card-header">
+      <div class="card-title">Flow: Checked In → Working Tree → Built Bundles → Live Processes</div>
+      <div class="card-sub" id="pipelineHint">Everything side by side so you can see where code actually lives</div>
+    </div>
+    <div class="pipeline" id="pipeline"></div>
+  </section>
+
+  <!-- Bundles + Processes Detail -->
+  <section class="card">
+    <div class="card-header">
+      <div class="card-title">Built &amp; Installed App Bundles</div>
+      <div class="card-sub">Sorted newest binary first · matching SHA-256 means identical executable</div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Bundle</th>
+            <th>State</th>
+            <th>Version</th>
+            <th>Binary Built</th>
+            <th>Freshness vs Edits</th>
+            <th>SHA-256</th>
+            <th>Bundle ID / Notes</th>
+          </tr>
+        </thead>
+        <tbody id="bundlesBody"></tbody>
+      </table>
+    </div>
+    <div id="dormantBackupsNote" class="muted small" style="margin-top:10px;"></div>
+  </section>
+
+  <div class="grid-2">
+    <!-- Git Checked-in vs Local Truth -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <div class="card-title">Git &amp; Checked-In Reality Check</div>
+          <div class="card-sub" id="gitSummary">Comparing working tree against origin/main vs local HEAD</div>
+        </div>
+        <input id="gitFilter" class="search-input" type="search" placeholder="Filter files…">
+      </div>
+      <div class="tabs" style="margin-bottom: 12px;">
+        <button class="tab active" data-tab="truth">Uncommitted vs origin/main</button>
+        <button class="tab" data-tab="commits">Branch Divergence</button>
+        <button class="tab" data-tab="raw">Raw git status (vs HEAD)</button>
+      </div>
+      <div id="gitPanel"></div>
+    </section>
+
+    <!-- Live Processes + Recent File Activity -->
+    <div style="display:flex; flex-direction:column; gap:16px;">
+      <section class="card" style="margin-bottom:0;">
+        <div class="card-header">
+          <div class="card-title">Live Processes &amp; Background Helpers</div>
+          <div class="card-sub" id="procSummary"></div>
+        </div>
+        <div id="processesPanel"></div>
+      </section>
+
+      <section class="card" style="margin-bottom:0;">
+        <div class="card-header">
+          <div class="card-title">Newest File Edits</div>
+          <div class="card-sub">Highlighted = edited <em>after</em> newest built bundle</div>
+        </div>
+        <div id="recentFilesPanel" class="file-list"></div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<script>
+const state = {
+  data: null,
+  autoRefresh: true,
+  gitTab: 'truth',
+  gitFilter: '',
+  timer: null,
+};
+
+function esc(s) {
+  return String(s ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function relTime(ts, nowTs) {
+  if (!ts) return '—';
+  const diff = Math.round((nowTs || Date.now() / 1000) - ts);
+  const abs = Math.abs(diff);
+  const suffix = diff >= 0 ? 'ago' : 'from now';
+  if (abs < 5) return 'just now';
+  if (abs < 60) return `${abs}s ${suffix}`;
+  if (abs < 3600) return `${Math.floor(abs / 60)}m ${abs % 60}s ${suffix}`;
+  if (abs < 86400) return `${Math.floor(abs / 3600)}h ${Math.floor((abs % 3600) / 60)}m ${suffix}`;
+  return `${Math.floor(abs / 86400)}d ${Math.floor((abs % 86400) / 3600)}h ${suffix}`;
+}
+
+function fmtShortTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  if (sameDay) return `Today ${timeStr}`;
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + timeStr;
+}
+
+function fmtDuration(sec) {
+  if (sec == null) return '—';
+  const s = Math.round(sec);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}
+
+function roleLabel(role) {
+  switch (role) {
+    case 'working': return '<span class="pill pill-blue">WORKING</span>';
+    case 'build-cache': return '<span class="pill pill-purple">RAW BUILD</span>';
+    case 'system-app': return '<span class="pill pill-muted">/Applications</span>';
+    case 'user-app': return '<span class="pill pill-muted">~/Applications</span>';
+    case 'backup': return '<span class="pill pill-amber">BACKUP</span>';
+    default: return '<span class="pill pill-muted">APP</span>';
+  }
+}
+
+function renderAlerts(data) {
+  const el = document.getElementById('alerts');
+  if (!data.alerts || !data.alerts.length) {
+    el.innerHTML = `<div class="alert info"><span class="alert-badge">OK</span><div><div class="alert-title">Everything looks clean and aligned</div></div></div>`;
+    return;
+  }
+  el.innerHTML = data.alerts.map(a => `
+    <div class="alert ${esc(a.level)}">
+      <span class="alert-badge">${a.level === 'danger' ? 'ALERT' : a.level === 'warn' ? 'CHECK' : 'INFO'}</span>
+      <div>
+        <div class="alert-title">${esc(a.title)}</div>
+        <div class="alert-detail">${esc(a.detail)}</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function renderPipeline(data) {
+  const nowTs = data.generated_at_ts;
+  const g = data.git;
+  const truth = g.truth_vs_origin_main;
+  const liveGuis = data.processes.gui_apps;
+  const orphans = data.processes.helpers.filter(h => h.orphaned);
+  const newestSource = data.sources.recent_files[0];
+  const editedAfterBuild = data.sources.recent_files.filter(f => f.newer_than_latest_build);
+
+  const stage1 = `
+    <div class="stage stage-checked">
+      <div class="stage-label"><span>1. Checked In</span><span class="pill pill-purple">${esc(g.branch)}</span></div>
+      <div class="stage-metric">${g.behind === 0 && g.ahead === 0 ? 'In sync' : `-${g.behind} / +${g.ahead}`}</div>
+      <div class="stage-rows">
+        <div class="mini-item">
+          <div class="mini-top"><span>origin/main</span><span class="mono muted">${esc(g.origin_main.sha)}</span></div>
+          <div class="mini-meta" title="${esc(g.origin_main.subject)}">${esc(g.origin_main.subject)}</div>
+        </div>
+        <div class="mini-item ${g.behind > 0 ? 'is-stale' : ''}">
+          <div class="mini-top"><span>Local HEAD</span><span class="mono muted">${esc(g.head.sha)}</span></div>
+          <div class="mini-meta" title="${esc(g.head.subject)}">${esc(g.head.subject)}</div>
+        </div>
+        <div class="mini-meta">Tags: ${g.recent_tags.slice(0, 3).map(esc).join(', ') || 'none'} · Stashes: ${g.stash_count}</div>
+      </div>
+    </div>`;
+
+  const stage2 = `
+    <div class="stage stage-working">
+      <div class="stage-label"><span>2. Working Tree</span><span class="pill ${editedAfterBuild.length ? 'pill-amber' : 'pill-green'}">${editedAfterBuild.length ? editedAfterBuild.length + ' post-build edits' : 'No unbuilt edits'}</span></div>
+      <div class="stage-metric">${truth.local_only_new_files.length + truth.modified_files.length} real changes</div>
+      <div class="stage-rows">
+        <div class="mini-item">
+          <div class="mini-top"><span>Truly uncommitted vs origin/main</span></div>
+          <div class="mini-meta">${truth.local_only_new_files.length} new · ${truth.modified_files.length} modified · ${truth.deleted_files.length} deleted</div>
+        </div>
+        <div class="mini-item ${editedAfterBuild.length ? 'is-stale' : ''}">
+          <div class="mini-top"><span>Latest file edit</span><span class="mono small">${newestSource ? relTime(newestSource.mtime_ts, nowTs) : '—'}</span></div>
+          <div class="mini-meta">${newestSource ? esc(newestSource.path) : '—'}</div>
+        </div>
+        <div class="mini-meta">Raw git status: ${g.raw_vs_head.unstaged_count}M · ${g.raw_vs_head.staged_count}S · ${g.raw_vs_head.untracked_count}?</div>
+      </div>
+    </div>`;
+
+  const topBundles = data.bundles.slice(0, 4);
+  const stage3 = `
+    <div class="stage stage-built">
+      <div class="stage-label"><span>3. Built Bundles</span><span class="pill pill-blue">${data.bundles.length} active</span></div>
+      <div class="stage-metric">${new Set(data.bundles.map(b => b.sha256).filter(Boolean)).size} distinct binaries</div>
+      <div class="stage-rows">
+        ${topBundles.map(b => `
+          <div class="mini-item ${b.live_gui_pids.length ? 'is-live' : ''}">
+            <div class="mini-top">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(b.name)}</span>
+              <span class="pill ${b.stale_vs_sources ? 'pill-amber' : 'pill-green'}">b${esc(b.build)}</span>
+            </div>
+            <div class="mini-meta">${fmtShortTime(b.binary_mtime_iso)} · ${esc(b.sha256 || '?')}</div>
+          </div>
+        `).join('')}
+        ${data.dormant_backup_count ? `<div class="mini-meta">+ ${data.dormant_backup_count} dormant hidden backup bundle(s) in ~/Applications</div>` : ''}
+      </div>
+    </div>`;
+
+  const stage4 = `
+    <div class="stage stage-live">
+      <div class="stage-label"><span>4. Live Processes</span><span class="pill ${orphans.length ? 'pill-red' : 'pill-green'}">${liveGuis.length} GUI · ${orphans.length} orphan</span></div>
+      <div class="stage-metric">${liveGuis.length} running app${liveGuis.length === 1 ? '' : 's'}</div>
+      <div class="stage-rows">
+        ${liveGuis.length ? liveGuis.map(p => `
+          <div class="mini-item is-live">
+            <div class="mini-top">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc((p.bundle_path || '').split('/').pop() || p.binary_name)}</span>
+              <span class="pill pill-green">PID ${p.pid}</span>
+            </div>
+            <div class="mini-meta">Started ${fmtShortTime(p.started_iso)} (${relTime(p.started_ts, nowTs)})</div>
+          </div>
+        `).join('') : '<div class="empty">No GUI apps running</div>'}
+        ${orphans.length ? `
+          <div class="mini-item is-orphan">
+            <div class="mini-top"><span>Orphaned helpers</span><span class="pill pill-red">${orphans.length}</span></div>
+            <div class="mini-meta">${orphans.map(o => `${esc(o.binary_name)} (${o.pid})`).join(', ')}</div>
+          </div>
+        ` : ''}
+      </div>
+    </div>`;
+
+  document.getElementById('pipeline').innerHTML =
+    stage1 + '<div class="pipe-arrow">→</div>' +
+    stage2 + '<div class="pipe-arrow">→</div>' +
+    stage3 + '<div class="pipe-arrow">→</div>' +
+    stage4;
+}
+
+function renderBundles(data) {
+  const nowTs = data.generated_at_ts;
+  // Color-code shared hashes
+  const hashCounts = {};
+  for (const b of data.bundles) {
+    if (b.sha256) hashCounts[b.sha256] = (hashCounts[b.sha256] || 0) + 1;
+  }
+
+  const rows = data.bundles.map(b => {
+    const isLive = b.live_gui_pids.length > 0;
+    const stateBadges = [];
+    if (isLive) {
+      stateBadges.push(`<span class="pill pill-green">LIVE · PID ${b.live_gui_pids.join(', ')}</span>`);
+    } else {
+      stateBadges.push(`<span class="pill pill-muted">Not running</span>`);
+    }
+    if (b.orphaned_helper_count > 0) {
+      stateBadges.push(`<span class="pill pill-red">${b.orphaned_helper_count} orphan helper${b.orphaned_helper_count > 1 ? 's' : ''}</span>`);
+    }
+
+    const freshness = b.stale_vs_sources
+      ? `<span class="pill pill-amber">Stale by ${fmtDuration(b.stale_seconds)}</span>`
+      : `<span class="pill pill-green">Up to date</span>`;
+
+    const notes = [];
+    if (b.is_repo_build_symlink_target) notes.push('<span class="pill pill-purple">./build/ThoughtStream.app target</span>');
+    if (b.live_gui_started_iso) notes.push(`<span class="muted small">Launched ${fmtShortTime(b.live_gui_started_iso)}</span>`);
+
+    const sharedNote = (b.sha256 && hashCounts[b.sha256] > 1) ? ' <span class="pill pill-blue">shared</span>' : '';
+
+    return `
+      <tr>
+        <td>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong>${esc(b.name)}</strong> ${roleLabel(b.role)}
+          </div>
+          <div class="mono muted small" style="margin-top:2px;">${esc(b.display_path)}</div>
+        </td>
+        <td><div style="display:flex;flex-direction:column;gap:4px;align-items:flex-start;">${stateBadges.join('')}</div></td>
+        <td class="mono">v${esc(b.version)} <span class="muted">b${esc(b.build)}</span></td>
+        <td class="mono">
+          <div>${fmtShortTime(b.binary_mtime_iso)}</div>
+          <div class="muted small">${relTime(b.binary_mtime_ts, nowTs)}</div>
+        </td>
+        <td>${freshness}</td>
+        <td class="mono small">${esc(b.sha256 || '—')}${sharedNote}</td>
+        <td>
+          <div class="mono small">${esc(b.bundle_id)}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:3px;">${notes.join('')}</div>
+        </td>
+      </tr>
+    `;
+  });
+
+  document.getElementById('bundlesBody').innerHTML = rows.join('') || '<tr><td colspan="7" class="empty">No ThoughtStream bundles found.</td></tr>';
+  const noteEl = document.getElementById('dormantBackupsNote');
+  noteEl.textContent = data.dormant_backup_count
+    ? `Hidden: ${data.dormant_backup_count} dormant .ThoughtStream-previous-*.app backup bundle(s) in ~/Applications (any backup that is currently running is always shown above).`
+    : '';
+}
+
+function renderProcesses(data) {
+  const nowTs = data.generated_at_ts;
+  const { gui_apps, helpers } = data.processes;
+  const orphans = helpers.filter(h => h.orphaned);
+  document.getElementById('procSummary').textContent =
+    `${gui_apps.length} GUI · ${helpers.length - orphans.length} attached helpers · ${orphans.length} orphaned`;
+
+  let html = '<div class="section-label">GUI Applications</div>';
+  if (!gui_apps.length) {
+    html += '<div class="empty">No ThoughtStream GUI apps running.</div>';
+  } else {
+    html += '<div style="display:flex;flex-direction:column;gap:6px;">' + gui_apps.map(g => {
+      const children = helpers.filter(h => !h.orphaned && h.attached_gui_pid === g.pid);
+      return `
+        <div class="mini-item is-live">
+          <div class="mini-top">
+            <span>${esc((g.bundle_path || '').replace(/^\/Users\/[^/]+/, '~') || g.binary_name)}</span>
+            <span class="pill pill-green">PID ${g.pid}</span>
+          </div>
+          <div class="mini-meta">Started ${fmtShortTime(g.started_iso)} (${relTime(g.started_ts, nowTs)}) · ${children.length} helper(s)</div>
+          ${children.map(c => `<div class="mini-meta" style="padding-left:10px;">↳ PID ${c.pid} · ${esc(c.binary_name)} (${fmtShortTime(c.started_iso)})</div>`).join('')}
+        </div>`;
+    }).join('') + '</div>';
+  }
+
+  if (orphans.length) {
+    html += '<div class="section-label" style="color:var(--red);">Orphaned Background Helpers (Parent App Closed)</div>';
+    html += '<div style="display:flex;flex-direction:column;gap:6px;">' + orphans.map(o => `
+      <div class="mini-item is-orphan">
+        <div class="mini-top">
+          <span>${esc(o.binary_name)}</span>
+          <span class="pill pill-red">ORPHAN · PID ${o.pid}</span>
+        </div>
+        <div class="mini-meta">${esc((o.bundle_path || '').replace(/^\/Users\/[^/]+/, '~'))}</div>
+        <div class="mini-meta">Started ${fmtShortTime(o.started_iso)} (${relTime(o.started_ts, nowTs)})</div>
+      </div>
+    `).join('') + '</div>';
+  }
+
+  document.getElementById('processesPanel').innerHTML = html;
+}
+
+function renderRecentFiles(data) {
+  const nowTs = data.generated_at_ts;
+  const files = data.sources.recent_files || [];
+  document.getElementById('recentFilesPanel').innerHTML = files.map(f => `
+    <div class="file-row ${f.newer_than_latest_build ? 'hot' : ''}">
+      <span class="file-path" title="${esc(f.path)}">${esc(f.path)}</span>
+      <span style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+        ${f.newer_than_latest_build ? '<span class="pill pill-amber">unbuilt</span>' : ''}
+        <span class="muted small">${fmtShortTime(f.mtime_iso)} · ${relTime(f.mtime_ts, nowTs)}</span>
+      </span>
+    </div>
+  `).join('') || '<div class="empty">No files scanned.</div>';
+}
+
+function renderGit(data) {
+  const g = data.git;
+  const truth = g.truth_vs_origin_main;
+  const q = state.gitFilter.trim().toLowerCase();
+  const match = (s) => !q || String(s).toLowerCase().includes(q);
+
+  document.getElementById('gitSummary').textContent =
+    `${g.branch} @ ${g.head.sha} · origin/main @ ${g.origin_main.sha} · ahead ${g.ahead}, behind ${g.behind}`;
+
+  const panel = document.getElementById('gitPanel');
+
+  if (state.gitTab === 'truth') {
+    const newFiles = truth.local_only_new_files.filter(match);
+    const modFiles = truth.modified_files.filter(r => match(r.path));
+    const delFiles = truth.deleted_files.filter(r => match(r.path));
+    const editedUntracked = truth.already_on_origin_but_edited.filter(match);
+
+    let html = `
+      <div class="section-label">Local-Only New Files Not on origin/main (${newFiles.length})</div>
+      <div class="file-list" style="max-height:160px;">
+        ${newFiles.map(p => `<div class="file-row"><span class="file-path">${esc(p)}</span><span class="pill pill-green">NEW</span></div>`).join('') || '<div class="empty">None</div>'}
+      </div>`;
+
+    if (editedUntracked.length) {
+      html += `
+        <div class="section-label">Already on origin/main, Untracked Locally, AND Edited (${editedUntracked.length})</div>
+        <div class="file-list" style="max-height:130px;">
+          ${editedUntracked.map(p => `<div class="file-row hot"><span class="file-path">${esc(p)}</span><span class="pill pill-amber">EDITED</span></div>`).join('')}
+        </div>`;
+    }
+
+    html += `
+      <div class="section-label">Modified Tracked Files vs origin/main (${modFiles.length})</div>
+      <div class="file-list" style="max-height:260px;">
+        ${modFiles.map(r => `
+          <div class="file-row">
+            <span class="file-path" title="${esc(r.path)}">${esc(r.path)}</span>
+            <span class="diff-stat">
+              ${r.binary ? '<span class="muted">binary</span>' : `<span class="add">+${r.added}</span><span class="del">-${r.deleted}</span>`}
+            </span>
+          </div>
+        `).join('') || '<div class="empty">None</div>'}
+      </div>`;
+
+    if (delFiles.length) {
+      html += `
+        <div class="section-label">Deleted vs origin/main (${delFiles.length})</div>
+        <div class="file-list" style="max-height:120px;">
+          ${delFiles.map(r => `<div class="file-row"><span class="file-path">${esc(r.path)}</span><span class="pill pill-red">DEL</span></div>`).join('')}
+        </div>`;
+    }
+
+    html += `
+      <div class="muted small" style="margin-top:10px;">
+        Note: ${truth.already_on_origin_untracked.length} locally untracked file(s) are already merged on <span class="mono">origin/main</span> (hidden here because they are already checked in upstream).
+      </div>`;
+
+    panel.innerHTML = html;
+    return;
+  }
+
+  if (state.gitTab === 'commits') {
+    const behind = g.behind_commits.filter(c => match(c.sha + ' ' + c.subject));
+    const ahead = g.ahead_commits.filter(c => match(c.sha + ' ' + c.subject));
+    panel.innerHTML = `
+      <div class="section-label">On origin/main, NOT in local HEAD (${behind.length})</div>
+      <div class="file-list" style="max-height:240px;">
+        ${behind.map(c => `
+          <div class="commit-row">
+            <span class="commit-sha">${esc(c.sha)}</span>
+            <span style="flex:1;">${esc(c.subject)}</span>
+            <span class="mono muted small">${esc(c.date.slice(0, 16))}</span>
+          </div>
+        `).join('') || '<div class="empty">Local HEAD has all origin/main commits.</div>'}
+      </div>
+      <div class="section-label">In local HEAD, NOT on origin/main (${ahead.length})</div>
+      <div class="file-list" style="max-height:180px;">
+        ${ahead.map(c => `
+          <div class="commit-row">
+            <span class="commit-sha">${esc(c.sha)}</span>
+            <span style="flex:1;">${esc(c.subject)}</span>
+            <span class="mono muted small">${esc(c.date.slice(0, 16))}</span>
+          </div>
+        `).join('') || '<div class="empty">No unpushed local commits.</div>'}
+      </div>`;
+    return;
+  }
+
+  // Raw git status vs HEAD
+  const raw = g.raw_vs_head;
+  const staged = raw.staged.filter(r => match(r.path));
+  const unstaged = raw.unstaged.filter(r => match(r.path));
+  const untracked = raw.untracked.filter(match);
+  const onOriginSet = new Set(truth.already_on_origin_untracked);
+
+  panel.innerHTML = `
+    <div class="section-label">Staged (${staged.length})</div>
+    <div class="file-list" style="max-height:100px;">
+      ${staged.map(r => `<div class="file-row"><span class="file-path">${esc(r.path)}</span><span class="pill pill-green">${esc(r.status)}</span></div>`).join('') || '<div class="empty">Nothing staged</div>'}
+    </div>
+    <div class="section-label">Unstaged Modified vs HEAD (${unstaged.length})</div>
+    <div class="file-list" style="max-height:190px;">
+      ${unstaged.map(r => `<div class="file-row"><span class="file-path">${esc(r.path)}</span><span class="pill pill-amber">${esc(r.status)}</span></div>`).join('') || '<div class="empty">None</div>'}
+    </div>
+    <div class="section-label">Untracked vs HEAD (${untracked.length})</div>
+    <div class="file-list" style="max-height:190px;">
+      ${untracked.map(p => `
+        <div class="file-row">
+          <span class="file-path">${esc(p)}</span>
+          ${onOriginSet.has(p) ? '<span class="pill pill-purple">already on origin/main</span>' : '<span class="pill pill-green">local only</span>'}
+        </div>
+      `).join('') || '<div class="empty">None</div>'}
+    </div>`;
+}
+
+function renderAll() {
+  if (!state.data) return;
+  const d = state.data;
+  document.getElementById('repoPath').textContent = d.repo_root;
+  document.getElementById('lastUpdated').textContent = 'Updated ' + fmtShortTime(d.generated_at_iso);
+  renderAlerts(d);
+  renderPipeline(d);
+  renderBundles(d);
+  renderProcesses(d);
+  renderRecentFiles(d);
+  renderGit(d);
+}
+
+async function fetchStatus() {
+  const dot = document.getElementById('statusDot');
+  try {
+    const res = await fetch('/api/status', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    state.data = await res.json();
+    dot.className = 'pulse-dot' + (state.autoRefresh ? '' : ' paused');
+    renderAll();
+  } catch (err) {
+    dot.className = 'pulse-dot error';
+    document.getElementById('lastUpdated').textContent = 'Error: ' + err.message;
+  }
+}
+
+function scheduleRefresh() {
+  if (state.timer) clearInterval(state.timer);
+  if (state.autoRefresh) {
+    state.timer = setInterval(fetchStatus, 5000);
+  }
+}
+
+document.getElementById('refreshBtn').addEventListener('click', fetchStatus);
+document.getElementById('autoBtn').addEventListener('click', (e) => {
+  state.autoRefresh = !state.autoRefresh;
+  e.target.textContent = state.autoRefresh ? 'Auto-refresh: 5s' : 'Auto-refresh: paused';
+  e.target.classList.toggle('active', state.autoRefresh);
+  document.getElementById('statusDot').className = 'pulse-dot' + (state.autoRefresh ? '' : ' paused');
+  scheduleRefresh();
+});
+
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.gitTab = btn.dataset.tab;
+    renderGit(state.data);
+  });
+});
+
+document.getElementById('gitFilter').addEventListener('input', (e) => {
+  state.gitFilter = e.target.value;
+  if (state.data) renderGit(state.data);
+});
+
+fetchStatus();
+scheduleRefresh();
+</script>
+</body>
+</html>

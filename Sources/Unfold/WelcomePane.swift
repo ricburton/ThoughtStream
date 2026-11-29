@@ -69,7 +69,7 @@ final class WelcomePane: NSViewController {
         let project = ThemedButton(title: "Open project…", target: self, action: #selector(openProject)); project.bezelStyle = .rounded
         for button in [start, project] { button.font = Typography.interface }
         let actions = NSStackView(views: [start, project]); actions.orientation = .horizontal; actions.alignment = .centerY; actions.spacing = 12
-        let note = NSTextField(wrappingLabelWithString: "Use Codex with ChatGPT or your signed-in Claude Code account.\nChats and shared activity are saved on this Mac.")
+        let note = NSTextField(wrappingLabelWithString: "Use Codex with ChatGPT, Claude Code, or Grok.\nChats and shared activity are saved on this Mac.")
         note.attributedStringValue = Typography.wrappingText(note.stringValue, font: Typography.caption, color: FeedPalette.muted, alignment: .center)
         let stack = NSStackView(views: [icon, title, description, actions, note]); stack.orientation = .vertical; stack.alignment = .centerX; stack.spacing = 24
         stack.setCustomSpacing(12, after: title)

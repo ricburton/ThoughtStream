@@ -156,6 +156,7 @@ final class MessageOutbox {
         if isRetryableRejection(message: message) { return true }
         // Waiting does not fix an account, allowance or request problem.
         // Retrying those would only repeat the same refusal.
+        if UsageLimitNotice.matches(message) { return false }
         if ["usage limit", "limit reached", "quota", "billing", "credit", "unauthorized", "authentication", "sign in",
             "log in", "permission", "not found", "invalid", "unsupported"].contains(where: { text.contains($0) }) { return false }
         return ["stream disconnected", "stream closed", "stream error", "error sending request", "connection error", "connection closed",

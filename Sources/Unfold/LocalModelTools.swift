@@ -184,6 +184,7 @@ final class LocalToolbox {
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = ["/opt/homebrew/bin", "/usr/local/bin", environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"].joined(separator: ":")
         for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "CLAUDECODE"] { environment.removeValue(forKey: key) }
+        GeminiConnection.stripNestedSessionEnvironment(from: &environment)
         environment["TERM"] = "dumb"
         process.environment = environment
         process.standardInput = FileHandle.nullDevice

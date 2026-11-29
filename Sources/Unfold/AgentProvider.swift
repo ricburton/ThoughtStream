@@ -1,12 +1,13 @@
 import Foundation
 
 enum AgentProvider: String, CaseIterable, Codable {
-    case codex, claude, gemini, local
+    case codex, claude, gemini, grok, local
     var label: String {
         switch self {
         case .codex: return "Codex"
         case .claude: return "Claude Code"
         case .gemini: return "Gemini"
+        case .grok: return "Grok"
         case .local: return "Local Model"
         }
     }
@@ -21,6 +22,7 @@ enum AgentProvider: String, CaseIterable, Codable {
         switch self {
         case .claude: return "Claude permissions · ask before actions"
         case .gemini: return "Gemini · actions requiring approval are blocked"
+        case .grok: return "Grok · actions requiring approval are refused"
         case .local: return "Local tools · ask before actions"
         case .codex: return AccessMode.selected.label
         }

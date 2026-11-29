@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-/// Gemini CLI's documented headless JSONL protocol. Each turn starts a process
+/// Google's documented headless JSONL protocols. Each turn starts a process
 /// and resumes the exact provider session; no prompt is sent during discovery.
 @MainActor
 final class GeminiConnection {
@@ -17,19 +17,39 @@ final class GeminiConnection {
     private var failure: String?
     private var interrupted = false
     private var tools: [String: [String: Any]] = [:]
+    private var antigravity = false
+    private var responseStep: Int?
 
-    static func executable() throws -> URL {
+    static func isAntigravity(_ executable: URL) -> Bool {
+        ["agy", "antigravity"].contains(executable.deletingPathExtension().lastPathComponent)
+    }
+
+    static func executable(antigravity: Bool? = nil) throws -> URL {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let paths = [UserDefaults.standard.string(forKey: "geminiPath"), home + "/.local/bin/gemini",
-                     "/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"]
-            .compactMap { $0 } + (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { String($0) + "/gemini" }
+        let names = antigravity.map { $0 ? ["agy"] : ["gemini"] } ?? ["agy", "gemini"]
+        let directories = [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+            + (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        let override = UserDefaults.standard.string(forKey: "geminiPath").flatMap { path -> String? in
+            guard let antigravity else { return path }
+            return isAntigravity(URL(fileURLWithPath: path)) == antigravity ? path : nil
+        }
+        let paths = [override].compactMap { $0 } + names.flatMap { name in directories.map { $0 + "/" + name } }
         guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            throw CodexConnection.error("Install Gemini CLI in Terminal with ‘npm install -g @google/gemini-cli’, then run ‘gemini’ to sign in. Return here and retry your message.")
+            throw CodexConnection.error(antigravity == false
+                ? "This conversation belongs to the legacy Gemini CLI. Install and sign in to ‘gemini’ to resume it, or start a new Gemini chat with Antigravity."
+                : "Install Google's Antigravity CLI, then run ‘agy’ in Terminal to sign in. Return here and retry your message.")
         }
         return URL(fileURLWithPath: path)
     }
 
-    static func arguments(model: String, mode: AccessMode, resume: String?) -> [String] {
+    static func arguments(model: String, mode: AccessMode, resume: String?, antigravity: Bool = false) -> [String] {
+        if antigravity {
+            var args = ["--input-format", "stream-json", "--output-format", "stream-json", "--model", model,
+                        "--settings", "{\"agentMode\":\"\",\"toolPermission\":\"request-review\"}"]
+            if mode == .fullAccess { args.append("--dangerously-skip-permissions") }
+            if let resume { args += ["--conversation", resume] }
+            return args
+        }
         // Headless CLI cannot display permission prompts. In default mode it
         // denies actions needing approval; only explicit Full access uses yolo.
         var args = ["--output-format", "stream-json", "--model", model,
@@ -38,9 +58,35 @@ final class GeminiConnection {
         return args
     }
 
+    nonisolated static func stripNestedSessionEnvironment(from environment: inout [String: String]) {
+        for key in Array(environment.keys) where key == "GEMINI_CLI" || key.hasPrefix("GEMINI_CLI_") {
+            environment.removeValue(forKey: key)
+        }
+    }
+
+    nonisolated static func subprocessEnvironment(from base: [String: String], executable: URL) -> [String: String] {
+        var env = base
+        stripNestedSessionEnvironment(from: &env)
+        env["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
+        env["NO_COLOR"] = "1"
+        return env
+    }
+
     func send(_ prompt: String, attachments: [ChatAttachment], executable: URL, project: URL,
               model: String, resume: String?, beforeLaunch: () throws -> Void = {}) throws {
         guard process == nil else { throw CodexConnection.error("Wait for Gemini to finish, or stop the current turn.") }
+        // Persist the runtime in the opaque session ID so legacy conversations
+        // never get resumed against a different provider's session store.
+        var executable = executable
+        var resume = resume
+        if let id = resume {
+            let requiresAntigravity = id.hasPrefix("agy:")
+            if Self.isAntigravity(executable) != requiresAntigravity {
+                executable = try Self.executable(antigravity: requiresAntigravity)
+            }
+            if requiresAntigravity { resume = String(id.dropFirst(4)) }
+        }
+        let usesAntigravity = Self.isAntigravity(executable)
         _ = try Session.messageInput(prompt, attachments: attachments)
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("thoughtstream-gemini-" + UUID().uuidString)
@@ -58,24 +104,25 @@ final class GeminiConnection {
         }
         let inputURL = directory.appendingPathComponent("input.txt")
         let errorURL = directory.appendingPathComponent("stderr.txt")
-        try Data(input.utf8).write(to: inputURL)
+        let inputData = usesAntigravity
+            ? try JSONSerialization.data(withJSONObject: ["event": "user", "message": ["content": input]]) + Data([10])
+            : Data(input.utf8)
+        try inputData.write(to: inputURL)
         fm.createFile(atPath: errorURL.path, contents: nil)
         let stdin = try FileHandle(forReadingFrom: inputURL)
         let stderr = try FileHandle(forWritingTo: errorURL)
         defer { if !launched { try? stdin.close(); try? stderr.close() } }
         let task = Process(), stdout = Pipe()
         task.executableURL = executable; task.currentDirectoryURL = project
-        task.arguments = Self.arguments(model: model, mode: AccessMode.selected, resume: resume)
-        if !attachments.isEmpty { task.arguments! += ["--include-directories", directory.path] }
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
-        env["NO_COLOR"] = "1"
-        task.environment = env
+        task.arguments = Self.arguments(model: model, mode: AccessMode.selected, resume: resume, antigravity: usesAntigravity)
+        if !attachments.isEmpty { task.arguments! += [usesAntigravity ? "--add-dir" : "--include-directories", directory.path] }
+        task.environment = Self.subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable)
         task.standardInput = stdin; task.standardOutput = stdout; task.standardError = stderr
         try beforeLaunch()
         try task.run()
         launched = true
         process = task
+        antigravity = usesAntigravity; responseStep = nil
         let token = UUID(); generation = token
         buffer.removeAll(); text = ""; result = nil; failure = nil; interrupted = false; tools.removeAll()
         messageID = UUID().uuidString; turnID = UUID().uuidString
@@ -115,6 +162,7 @@ final class GeminiConnection {
 
     private func receive(_ event: [String: Any]) {
         onEvent?(["_provider": "gemini", "payload": event])
+        if antigravity { receiveAntigravity(event); return }
         switch event["type"] as? String {
         case "init":
             if let id = event["session_id"] as? String, !id.isEmpty { onSession?(id) }
@@ -149,6 +197,44 @@ final class GeminiConnection {
         }
     }
 
+    private func receiveAntigravity(_ event: [String: Any]) {
+        switch event["event"] as? String {
+        case "init":
+            if let id = event["conversation_id"] as? String, !id.isEmpty { onSession?("agy:" + id) }
+        case "step_update":
+            guard let step = event["step_update"] as? [String: Any] else { return }
+            if step["step_type"] as? String == "agent_response" {
+                let index = step["step_index"] as? Int
+                if responseStep != index { finishMessage(final: false); responseStep = index }
+                if let delta = step["text_delta"] as? String, !delta.isEmpty {
+                    ConnectivityMonitor.shared.recordNetworkActivity()
+                    text += delta
+                    emit("item/agentMessage/delta", ["itemId": messageID, "delta": delta])
+                }
+            } else if step["step_type"] as? String == "tool", let index = step["step_index"] as? Int {
+                finishMessage(final: false)
+                let id = "agy-tool-\(index)"
+                let info = step["tool_info"] as? [String: Any] ?? [:]
+                var item = tools[id] ?? ["id": id, "type": "dynamicToolCall"]
+                item["tool"] = step["tool_name"] ?? info["name"] ?? "Gemini tool"
+                item["arguments"] = info["parameters"] ?? item["arguments"] ?? [:]
+                let done = step["state"] as? String == "DONE"
+                item["status"] = done ? (info["error"] == nil ? "completed" : "failed") : "inProgress"
+                item["output"] = info["output"]; item["error"] = info["error"]
+                if done { tools.removeValue(forKey: id) } else { tools[id] = item }
+                emit(done ? "item/completed" : "item/started", ["item": item])
+            }
+        case "result":
+            guard let envelope = event["result"] as? [String: Any] else { return }
+            result = envelope
+            if let id = envelope["conversation_id"] as? String, !id.isEmpty { onSession?("agy:" + id) }
+            if let error = envelope["error"] as? String, !error.isEmpty { failure = error }
+            // The terminal response is authoritative, including result-only replies.
+            if let response = envelope["response"] as? String, !response.isEmpty { text = response }
+        default: break
+        }
+    }
+
     private func finishMessage(final: Bool) {
         guard !text.isEmpty else { return }
         emit("item/completed", ["item": ["id": messageID, "type": "agentMessage", "text": text,
@@ -161,13 +247,14 @@ final class GeminiConnection {
         if !buffer.isEmpty, let event = try? JSONSerialization.jsonObject(with: buffer) as? [String: Any] { receive(event) }
         buffer.removeAll()
         process = nil; generation = nil
-        let success = status == 0 && result?["status"] as? String == "success" && failure == nil && !interrupted
+        let success = status == 0 && (result?["status"] as? String)?.lowercased() == "success" && failure == nil && !interrupted
         finishMessage(final: success)
         var turn: [String: Any] = ["id": turnID ?? "", "status": interrupted ? "interrupted" : success ? "completed" : "failed"]
         if !success && !interrupted {
             let resultError = result?["error"] as? [String: Any]
             let detail = failure ?? resultError?["message"] as? String ?? (stderr.isEmpty ? "Gemini exited without a successful result (status \(status))." : stderr)
-            turn["error"] = ["message": detail + "\nIf sign-in is required, run ‘gemini’ in Terminal, then retry. Your model must be available to that account."]
+            let command = antigravity ? "agy" : "gemini"
+            turn["error"] = ["message": detail + "\nIf sign-in is required, run ‘\(command)’ in Terminal, then retry. Your model must be available to that account."]
         }
         turnID = nil
         emit("turn/completed", ["turn": turn])

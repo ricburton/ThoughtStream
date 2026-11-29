@@ -19,6 +19,12 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     private let contentInset = NSSize(width: PaneSpacing.textInset, height: 16)
     private var feed = FeedBuffer()
     private var starts: [Int] = []
+    /// The first record that is typeset. A very long chat shows its recent
+    /// part at once; earlier messages are typeset as the reader scrolls up to
+    /// them, so opening it does not wait on years of conversation.
+    private(set) var firstRendered = 0
+    private static let tailCharacters = 120_000
+    private static let tailMessages = 40
     private(set) var followsLatest = true
     private var positionObserver: NSObjectProtocol?
     private var updating = false
@@ -48,8 +54,11 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         let layout = ConversationLayoutManager()
         let container = ConversationTextContainer(containerSize: NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
         storage.addLayoutManager(layout); layout.addTextContainer(container)
-        transcript = NSTextView(frame: .zero, textContainer: container)
+        let text = ConversationTranscriptView(frame: .zero, textContainer: container)
+        transcript = text
         super.init(frame: frameRect)
+        // Selecting everything means every message, typeset or not.
+        text.onSelectAll = { [weak self] in self?.renderEarlier(self?.firstRendered ?? 0) }
         transcript.delegate = self
         radius = 0; fill = FeedPalette.canvas; drawsBorder = false
         let title = NSTextField(labelWithString: "Conversation")
@@ -93,6 +102,7 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
                     self.resizeAnchor = FeedTextScrollAnchor(document: self.transcript, viewport: self.scroll.documentVisibleRect)
                 }
                 guard let self, !self.updating, !self.scrollMotion.isAnimating else { return }
+                self.renderEarlierIfNearTop()
                 if self.transcript.bounds.height > self.scroll.contentSize.height + 2,
                    self.scroll.documentVisibleRect.maxY < self.transcript.bounds.maxY - 8 {
                     self.pauseFollowing()
@@ -114,6 +124,8 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
     func find(next: Bool = false) {
+        // Find looks through the whole conversation.
+        renderEarlier(firstRendered)
         transcript.usesFindBar = true
         window?.makeFirstResponder(transcript)
         let command = NSMenuItem()
@@ -135,8 +147,12 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         needsLayout = true
     }
 
-    static func includes(_ record: StreamRecord) -> Bool {
-        [StreamKind.user.rawValue, StreamKind.prose.rawValue].contains(record.kind)
+    /// Messages, replies, and the one kind of error that ends a conversation
+    /// until the account can be used again. `previous` is the message shown
+    /// just before: a provider can give that error as a reply as well.
+    static func includes(_ record: StreamRecord, after previous: StreamRecord? = nil) -> Bool {
+        if [StreamKind.user.rawValue, StreamKind.prose.rawValue].contains(record.kind) { return true }
+        return UsageLimitNotice.isShown(record) && previous?.text != record.text
     }
 
     func replace(_ records: [StreamRecord], preservingPosition: Bool = false) {
@@ -146,7 +162,7 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         let wasFollowing = followsLatest
         let selection = transcript.selectedRange()
         var updated = FeedBuffer()
-        for record in records where Self.includes(record) { updated.append(record, merging: true) }
+        for record in records where Self.includes(record, after: updated.records.last) { updated.append(record, merging: true) }
         let unchanged = zip(feed.records, updated.records).prefix { $0 == $1 }.count
         let contentChanged = unchanged != feed.records.count || unchanged != updated.records.count
         feed = updated
@@ -154,10 +170,21 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         updating = true
         if contentChanged {
             textAnimator?.stop(); textAnimator = nil
-            let start = unchanged < starts.count ? starts[unchanged] : storage.length
-            starts = Array(starts.prefix(unchanged))
+            let start: Int
+            var from = unchanged
+            if starts.isEmpty || (firstRendered > 0 && unchanged <= firstRendered) {
+                // Nothing is typeset yet, or the change reaches above what is:
+                // begin again from the recent part of the conversation.
+                let tail = Self.tailStart(feed.records)
+                firstRendered = preservingPosition && !starts.isEmpty ? min(firstRendered, tail) : tail
+                from = firstRendered; start = 0; starts = []
+            } else {
+                let kept = unchanged - firstRendered
+                start = kept < starts.count ? starts[kept] : storage.length
+                starts = Array(starts.prefix(kept))
+            }
             let suffix = NSMutableAttributedString(string: "")
-            for record in feed.records.dropFirst(unchanged) {
+            for record in feed.records.dropFirst(from) {
                 starts.append(start + suffix.length)
                 suffix.append(render(record))
             }
@@ -178,15 +205,15 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     }
 
     func append(_ record: StreamRecord, merging: Bool, resumeFollowing: Bool = true) {
-        guard Self.includes(record), let storage = transcript.textStorage else { return }
+        guard Self.includes(record, after: feed.records.last), let storage = transcript.textStorage else { return }
         textAnimator?.stop()
-        let row = feed.append(record, merging: merging)
+        let row = feed.append(record, merging: merging) - firstRendered
         let isNew = row >= starts.count
         updating = true
         storage.beginEditing()
         if row < starts.count {
             let start = starts[row]
-            storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start), with: render(feed.records[row]))
+            storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start), with: render(feed.records[row + firstRendered]))
         } else {
             starts.append(storage.length); storage.append(render(record))
         }
@@ -210,6 +237,7 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
 
     /// Re-typesets every message in the current style, keeping the reading position.
     func applyInterfaceStyle() {
+        working.updateColors()
         let all = feed.records
         // Keep the first message's offset so replace() rewrites, not appends.
         feed = FeedBuffer(); starts = Array(starts.prefix(1))
@@ -229,6 +257,9 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         if isUser, let status = record.queuedStatus {
             result.append(QueuedChatPresentation.label(status: status, detail: record.queuedDetail, messageID: record.queuedMessageID))
         }
+        let isNotice = UsageLimitNotice.isShown(record)
+        if record.kind == StreamKind.error.rawValue { result.append(UsageLimitNotice.heading()) }
+        let body = result.length
         var renderer = NativeFeedRenderer(size: max(9, (Typography.conversation.pointSize * textScale).rounded()), analyses: [:])
         for block in renderer.render(record) {
             switch block {
@@ -239,12 +270,16 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
             }
         }
         let messageRange = NSRange(location: 0, length: result.length)
+        if isNotice {
+            // The heading carries the warning; the message itself stays easy to read.
+            result.addAttribute(.foregroundColor, value: FeedPalette.text, range: NSRange(location: body, length: result.length - body))
+            UsageLimitNotice.linkAddresses(in: result)
+        }
         if isUser {
             // Syntax and links remain readable on the outgoing blue surface.
             result.addAttribute(.foregroundColor, value: NSColor.white, range: messageRange)
         }
-        let naturalWidth = result.boundingRect(with: NSSize(width: 10_000, height: CGFloat.greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).width
-        result.addAttribute(.conversationBubble, value: ConversationBubble(isUser: isUser, naturalWidth: ceil(naturalWidth)), range: messageRange)
+        result.addAttribute(.conversationBubble, value: ConversationBubble(isUser: isUser, naturalWidth: ceil(Self.naturalWidth(of: result))), range: messageRange)
         let gap = NSMutableParagraphStyle()
         gap.minimumLineHeight = ConversationBubble.verticalInset; gap.maximumLineHeight = ConversationBubble.verticalInset
         gap.paragraphSpacing = ConversationBubble.verticalInset
@@ -256,6 +291,27 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         let padded = NSMutableAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 6), .paragraphStyle: top])
         padded.append(result)
         return padded
+    }
+    /// One typesetter measures every message. `boundingRect` builds and
+    /// discards its own for each call, which dominated opening a long chat.
+    private static let widthStorage = NSTextStorage()
+    private static let widthLayout: NSLayoutManager = {
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(containerSize: NSSize(width: 10_000, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.backgroundLayoutEnabled = false
+        layout.addTextContainer(container)
+        widthStorage.addLayoutManager(layout)
+        return layout
+    }()
+    /// The width a message takes when nothing wraps it.
+    static func naturalWidth(of message: NSAttributedString) -> CGFloat {
+        guard message.length > 0, let container = widthLayout.textContainers.first else { return 0 }
+        widthStorage.setAttributedString(message)
+        widthLayout.ensureLayout(for: container)
+        let width = widthLayout.usedRect(for: container).maxX
+        widthStorage.setAttributedString(NSAttributedString())
+        return width
     }
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
         guard let url = link as? URL, url.scheme == "thoughtstream-queue" else { return false }
@@ -269,9 +325,65 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     }
     private func finishUpdate(animated: Bool = false) {
         empty.isHidden = !records.isEmpty
+        // Before the pane has a width there is nothing to wrap to: typesetting
+        // now would be thrown away. `layout()` sizes the transcript once it does.
+        guard scroll.contentSize.width >= 1 else { updating = false; return }
         sizeTranscript()
         if followsLatest && transcript.selectedRange().length == 0 { scrollToLatest(animated: animated) }
+        renderEarlierIfNearTop()
         updating = false
+    }
+
+    /// Where typesetting starts for a conversation shown from its latest
+    /// message: far enough back to fill many screens, and all of it when the
+    /// chat is not long.
+    static func tailStart(_ records: [StreamRecord]) -> Int {
+        var characters = 0
+        for index in records.indices.reversed() {
+            characters += records[index].text.utf8.count
+            if characters >= tailCharacters, records.count - index >= tailMessages { return index }
+        }
+        return 0
+    }
+
+    /// Typeset the messages just before the first one shown, leaving what is
+    /// on screen exactly where it is.
+    private func renderEarlier(_ count: Int? = nil) {
+        let count = count ?? Self.tailMessages
+        guard firstRendered > 0, count > 0, let storage = transcript.textStorage else { return }
+        let from = max(0, firstRendered - count)
+        let earlier = NSMutableAttributedString(string: "")
+        var offsets: [Int] = []
+        for record in feed.records[from..<firstRendered] {
+            offsets.append(earlier.length)
+            earlier.append(render(record))
+        }
+        let wasUpdating = updating
+        updating = true
+        textAnimator?.stop(); textAnimator = nil
+        resizeAnchor = nil
+        let height = transcript.frame.height, y = scroll.contentView.bounds.origin.y
+        storage.beginEditing()
+        storage.insert(earlier, at: 0)
+        storage.endEditing()
+        starts = offsets + starts.map { $0 + earlier.length }
+        firstRendered = from
+        revealState = StreamTextRevealState(text: transcript.string)
+        if scroll.contentSize.width >= 1 {
+            sizeTranscript()
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y + transcript.frame.height - height))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        updating = wasUpdating
+    }
+
+    /// Keep a screenful typeset above the reader, so scrolling up never meets a blank.
+    private func renderEarlierIfNearTop() {
+        guard firstRendered > 0, scroll.contentSize.width >= 1 else { return }
+        var rounds = 0
+        while firstRendered > 0, rounds < 8, scroll.documentVisibleRect.minY < max(600, scroll.contentSize.height) {
+            renderEarlier(); rounds += 1
+        }
     }
     private func pauseFollowing() { scrollMotion.cancel(); followsLatest = false; latest.isHidden = false }
     private func sizeTranscript() {
@@ -315,6 +427,8 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         let viewportSize = scroll.contentSize
         guard viewportSize != lastViewportSize else { return }
         lastViewportSize = viewportSize
+        // No width yet: there is nothing to wrap the transcript to.
+        guard viewportSize.width >= 1 else { return }
         updating = true
         scrollMotion.cancel()
         sizeTranscript()
@@ -326,6 +440,7 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: min(limit, max(0, y))))
             scroll.reflectScrolledClipView(scroll.contentView)
         }
+        renderEarlierIfNearTop()
         resizeAnchorExpiry?.cancel()
         let expiry = DispatchWorkItem { [weak self] in self?.resizeAnchorExpiry = nil }
         resizeAnchorExpiry = expiry
@@ -334,47 +449,71 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     }
 }
 
-/// Three pulsing dots in a small reply bubble, followed by what the agent is
-/// doing and for how long. Static under Reduce Motion.
+/// The transcript's text view. Select All reaches the whole conversation,
+/// including messages that have not been typeset yet.
+@MainActor
+final class ConversationTranscriptView: NSTextView {
+    var onSelectAll: (() -> Void)?
+    override func selectAll(_ sender: Any?) {
+        onSelectAll?()
+        super.selectAll(sender)
+    }
+}
+
+/// A compact activity line above the composer. The quiet dot rhythm signals
+/// ongoing work; the activity and tabular timer remain readable without motion.
 @MainActor
 final class ConversationWorkingIndicator: NSView {
-    static let height: CGFloat = 32
-    static let bottomMargin: CGFloat = 14
+    static let height: CGFloat = 24
+    static let bottomMargin: CGFloat = 8
     var detail: (() -> String?)?
     var onFinished: (() -> Void)?
-    private let bubble = NSView()
+    private let signal = NSView()
     private let label = NSTextField(labelWithString: "Working")
+    private let elapsed = NSTextField(labelWithString: "")
     private var dots: [CALayer] = []
     private var timer: Timer?
     private var startedAt: Date?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        bubble.wantsLayer = true
-        bubble.layer?.cornerRadius = Self.height / 2
-        label.font = Typography.caption; label.textColor = FeedPalette.muted
+        signal.wantsLayer = true
+        label.font = .systemFont(ofSize: Typography.caption.pointSize, weight: .medium)
+        label.textColor = FeedPalette.text
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        elapsed.font = Typography.counter; elapsed.textColor = FeedPalette.muted
+        elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
+        elapsed.isHidden = true
         for index in 0..<3 {
             let dot = CALayer()
-            dot.bounds = CGRect(x: 0, y: 0, width: 7, height: 7); dot.cornerRadius = 3.5
-            dot.position = CGPoint(x: 14 + CGFloat(index) * 11, y: Self.height / 2)
-            bubble.layer?.addSublayer(dot); dots.append(dot)
+            dot.bounds = CGRect(x: 0, y: 0, width: 4, height: 4); dot.cornerRadius = 2
+            dot.position = CGPoint(x: 3 + CGFloat(index) * 7, y: Self.height / 2)
+            dot.opacity = 0.75
+            signal.layer?.addSublayer(dot); dots.append(dot)
         }
-        for child in [bubble, label] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
+        let row = NSStackView(views: [signal, label, elapsed])
+        row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
         NSLayoutConstraint.activate([
-            bubble.leadingAnchor.constraint(equalTo: leadingAnchor), bubble.topAnchor.constraint(equalTo: topAnchor), bubble.bottomAnchor.constraint(equalTo: bottomAnchor),
-            bubble.widthAnchor.constraint(equalToConstant: 50),
-            label.leadingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: 14), label.trailingAnchor.constraint(equalTo: trailingAnchor),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+            row.leadingAnchor.constraint(equalTo: leadingAnchor), row.trailingAnchor.constraint(equalTo: trailingAnchor),
+            row.topAnchor.constraint(equalTo: topAnchor), row.bottomAnchor.constraint(equalTo: bottomAnchor),
+            signal.widthAnchor.constraint(equalToConstant: 22), signal.heightAnchor.constraint(equalToConstant: Self.height)
         ])
+        for child in [signal, label, elapsed, row] { child.setAccessibilityElement(false) }
         setAccessibilityElement(true); setAccessibilityRole(.staticText)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayOptionsChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         updateColors()
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
 
-    var text: String { label.stringValue }
+    var text: String { label.stringValue + (elapsed.isHidden ? "" : " " + elapsed.stringValue) }
 
     /// Names the latest activity in plain words; the stream shows the details.
     nonisolated static func activity(after records: [StreamRecord]) -> String {
@@ -410,13 +549,18 @@ final class ConversationWorkingIndicator: NSView {
             if timer != nil { onFinished?() }
             return
         }
-        var parts = [activity]
+        label.stringValue = activity
+        var duration = ""
         if let startedAt {
             let seconds = Int(Date().timeIntervalSince(startedAt))
-            if seconds > 0 { parts.append(seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s") }
+            if seconds > 0 { duration = seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s" }
         }
-        label.stringValue = parts.joined(separator: " · ")
-        setAccessibilityLabel("Agent is working: " + label.stringValue)
+        elapsed.stringValue = duration.isEmpty ? "" : "· " + duration
+        elapsed.isHidden = duration.isEmpty
+        setAccessibilityLabel("Agent is working: " + text)
+    }
+    @objc private func displayOptionsChanged() {
+        if timer != nil { animate() }
     }
     private func animate() {
         dots.forEach { $0.removeAllAnimations() }
@@ -431,10 +575,9 @@ final class ConversationWorkingIndicator: NSView {
             dot.add(pulse, forKey: "pulse")
         }
     }
-    private func updateColors() {
+    fileprivate func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            bubble.layer?.backgroundColor = FeedPalette.incomingMessage.cgColor
-            dots.forEach { $0.backgroundColor = FeedPalette.muted.cgColor }
+            dots.forEach { $0.backgroundColor = FeedPalette.blue.cgColor }
         }
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateColors() }

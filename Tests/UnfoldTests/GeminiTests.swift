@@ -140,6 +140,41 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(full.suffix(2), ["--resume", "exact-id"])
     }
 
+    func testSubprocessStripsInheritedNestedGeminiCLIEnvironmentVariables() async throws {
+        let executable = URL(fileURLWithPath: "/usr/local/bin/gemini")
+        let sanitized = GeminiConnection.subprocessEnvironment(
+            from: [
+                "HOME": "/tmp/home",
+                "GEMINI_CLI": "1",
+                "GEMINI_CLI_IN_SHELL": "1",
+                "GEMINI_CLI_NESTED_SESSION": "1",
+                "GEMINI_CLI_NO_RELAUNCH": "true",
+                "GEMINI_API_KEY": "keep-auth-var"
+            ],
+            executable: executable
+        )
+        XCTAssertNil(sanitized["GEMINI_CLI"])
+        XCTAssertNil(sanitized["GEMINI_CLI_IN_SHELL"])
+        XCTAssertNil(sanitized["GEMINI_CLI_NESTED_SESSION"])
+        XCTAssertNil(sanitized["GEMINI_CLI_NO_RELAUNCH"])
+        XCTAssertEqual(sanitized["GEMINI_API_KEY"], "keep-auth-var")
+        XCTAssertEqual(sanitized["NO_COLOR"], "1")
+
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixtureURL = try fixture(root, behavior: "success")
+        let session = Session(project: root, storageRoot: root, provider: .gemini)
+        defer { session.stop() }
+        try await session.connect(fixtureURL)
+        try await session.send("Check env")
+        try await waitForCompletion(session)
+        let calls = try String(contentsOf: root.appendingPathComponent("calls.jsonl"), encoding: .utf8).split(separator: "\n").map {
+            try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+        }
+        let seenNested = try XCTUnwrap(calls.first?["nestedEnv"] as? [String: String])
+        XCTAssertTrue(seenNested.isEmpty, "Nested Gemini CLI sentinel variables must not leak into spawned gemini process: \(seenNested)")
+    }
+
     private func temporaryDirectory() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("GeminiTests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -159,8 +194,9 @@ final class GeminiTests: XCTestCase {
         import json, os, re, sys, time
         prompt = sys.stdin.read()
         images = re.findall(r'@"([^"\\n]+)"', prompt)
+        nested = {k: v for k, v in os.environ.items() if k == 'GEMINI_CLI' or k.startswith('GEMINI_CLI_')}
         with open('calls.jsonl', 'a') as log:
-            log.write(json.dumps({'arguments': sys.argv[1:], 'prompt': prompt, 'imageExists': bool(images) and os.path.isfile(images[0])}) + '\\n')
+            log.write(json.dumps({'arguments': sys.argv[1:], 'prompt': prompt, 'imageExists': bool(images) and os.path.isfile(images[0]), 'nestedEnv': nested}) + '\\n')
         def emit(value):
             print(json.dumps(value, ensure_ascii=False), flush=True)
         emit({'type': 'init', 'session_id': 'fixture-session', 'model': sys.argv[sys.argv.index('--model') + 1]})

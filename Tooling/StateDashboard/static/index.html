@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ThoughtStream State Radar</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+        <div>
+          <h1>ThoughtStream State Radar</h1>
+          <div class="brand-sub">
+            <span id="repo-path" class="mono">Loading repository...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <span id="restarts-badge" class="pill pill-muted" title="~/Library/Caches/UnfoldNative/restarts-paused">
+          restarts: checking
+        </span>
+        <span id="updated-at" class="meta-text mono">--:--:--</span>
+
+        <label class="select-wrap" title="Auto-refresh interval">
+          <span class="sr-only">Auto refresh</span>
+          <select id="refresh-interval">
+            <option value="0">Auto: Off</option>
+            <option value="5000" selected>Auto: 5s</option>
+            <option value="15000">Auto: 15s</option>
+            <option value="30000">Auto: 30s</option>
+          </select>
+        </label>
+
+        <button id="refresh-btn" class="btn btn-primary" type="button">Refresh</button>
+        <button id="theme-btn" class="btn btn-ghost" type="button" title="Toggle light/dark theme">Light</button>
+      </div>
+    </header>
+
+    <section id="alerts-strip" class="alerts-strip" aria-live="polite"></section>
+
+    <section id="pipeline-strip" class="pipeline-strip" aria-label="State pipeline overview"></section>
+
+    <nav class="view-tabs" role="tablist" aria-label="Dashboard sections">
+      <button class="tab active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
+      <button class="tab" data-tab="live" role="tab" aria-selected="false">
+        Live <span class="tab-count" id="tab-count-live">0</span>
+      </button>
+      <button class="tab" data-tab="built" role="tab" aria-selected="false">
+        Built <span class="tab-count" id="tab-count-built">0</span>
+      </button>
+      <button class="tab" data-tab="git" role="tab" aria-selected="false">
+        Checked In <span class="tab-count" id="tab-count-git">0</span>
+      </button>
+      <button class="tab" data-tab="timeline" role="tab" aria-selected="false">
+        Timeline <span class="tab-count" id="tab-count-timeline">0</span>
+      </button>
+    </nav>
+
+    <main id="main-content" class="main-grid">
+      <section class="panel panel-live" data-section="live">
+        <div class="panel-header">
+          <div>
+            <h2>Live Processes</h2>
+            <p class="panel-sub">Running ThoughtStream apps, child Codex runtimes, and orphan helpers</p>
+          </div>
+          <div id="live-header-meta" class="panel-meta"></div>
+        </div>
+        <div id="live-body" class="panel-body"></div>
+      </section>
+
+      <section class="panel panel-built" data-section="built">
+        <div class="panel-header">
+          <div>
+            <h2>Built Artifacts</h2>
+            <p class="panel-sub">Installed &amp; cached .app bundles compared against latest source edits</p>
+          </div>
+          <div id="built-header-meta" class="panel-meta"></div>
+        </div>
+        <div id="built-body" class="panel-body"></div>
+      </section>
+
+      <section class="panel panel-git" data-section="git">
+        <div class="panel-header">
+          <div>
+            <h2>Checked In (Git)</h2>
+            <p class="panel-sub">Real local delta vs upstream, separated from behind-HEAD noise</p>
+          </div>
+          <div class="git-controls">
+            <div class="segmented" role="group" aria-label="Git comparison mode">
+              <button class="seg-btn active" data-git-mode="upstream" type="button">vs origin/main</button>
+              <button class="seg-btn" data-git-mode="head" type="button">Raw vs HEAD</button>
+            </div>
+            <input id="git-filter" class="search-input" type="search" placeholder="Filter files..." />
+          </div>
+        </div>
+        <div id="git-body" class="panel-body"></div>
+      </section>
+
+      <section class="panel panel-timeline" data-section="timeline">
+        <div class="panel-header">
+          <div>
+            <h2>Chronological Timeline &amp; Hot Files</h2>
+            <p class="panel-sub">Exact ordering of recent edits, builds, launches, and commits</p>
+          </div>
+          <div id="timeline-header-meta" class="panel-meta"></div>
+        </div>
+        <div id="timeline-body" class="panel-body"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over diff drawer -->
+  <div id="diff-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="diff-drawer" class="drawer hidden" aria-label="File diff viewer">
+    <div class="drawer-header">
+      <div class="drawer-title-wrap">
+        <h3 id="diff-title" class="mono">Diff</h3>
+        <div id="diff-subtitle" class="meta-text"></div>
+      </div>
+      <div class="drawer-actions">
+        <div class="segmented" role="group" aria-label="Diff base">
+          <button class="seg-btn active" data-diff-base="upstream" type="button">vs upstream</button>
+          <button class="seg-btn" data-diff-base="HEAD" type="button">vs HEAD</button>
+        </div>
+        <button id="diff-close" class="btn btn-ghost" type="button">Close</button>
+      </div>
+    </div>
+    <pre id="diff-content" class="diff-view"></pre>
+  </aside>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

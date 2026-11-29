@@ -45,8 +45,8 @@ final class ProjectNavigationTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(tableFrame.height, 28)
             // Projects, then Open Project, Project Up and Project Down: one row above the list.
             XCTAssertLessThanOrEqual(headingFrame.maxX, frames[0].minX)
-            XCTAssertLessThanOrEqual(frames[0].maxX, frames[1].minX + 0.5)
-            XCTAssertLessThanOrEqual(frames[1].maxX, frames[2].minX + 0.5)
+            XCTAssertEqual(frames[1].minX - frames[0].maxX, 12, accuracy: 0.5)
+            XCTAssertEqual(frames[2].minX - frames[1].maxX, 8, accuracy: 0.5)
             XCTAssertEqual(frames[2].maxX, newChatFrame.maxX, accuracy: 0.5)
             for (button, frame) in zip([open, up, down], frames) {
                 // The same quiet glyph as New chat at the top of the sidebar.
