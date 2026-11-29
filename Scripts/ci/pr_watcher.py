@@ -27,7 +27,7 @@ import xml.etree.ElementTree as ET
 DEFAULTS = {
     "repository": "ricburton/ThoughtStream",
     "tart": "/Users/administrator/ThoughtStreamCI/tools/tart.app/Contents/MacOS/tart",
-    "template": "thoughtstream-ci-base",
+    "template": "thoughtstream-ci-xcode-base",
     "poll_seconds": 300,
     "max_attempts": 3,
     "retry_seconds": 300,
@@ -54,6 +54,7 @@ repository="$1"; pr="$2"; head="$3"; base="$4"
 /usr/bin/uname -m
 /usr/bin/swift --version
 /usr/bin/id
+xcrun --find xctest >/dev/null 2>&1 || { echo 'Full Xcode is required: XCTest runner is missing' >&2; exit 46; }
 mkdir -p /tmp/thoughtstream-ci/repo
 cd /tmp/thoughtstream-ci/repo
 git init -q
@@ -513,8 +514,8 @@ class Runner:
                 self.store.publish()
             setup = self.command(["exec", "-i", job["vm_name"]] + SAFE_GUEST_ENV + ["/bin/bash", "-s", "--", self.config["repository"],
                                  str(job["pr_number"]), job["head_sha"], job["base_sha"]], directory / "setup.log", remaining(self.config["setup_timeout"]), SETUP_SCRIPT)
-            if setup["returncode"] in (43, 44, 45) and not setup["timed_out"]:
-                result = {"status": {43: "merge_conflict", 44: "revision_unavailable", 45: "revision_mismatch"}[setup["returncode"]], "retryable": False, "setup": setup}
+            if setup["returncode"] in (43, 44, 45, 46) and not setup["timed_out"]:
+                result = {"status": {43: "merge_conflict", 44: "revision_unavailable", 45: "revision_mismatch", 46: "environment_error"}[setup["returncode"]], "retryable": False, "setup": setup}
             else:
                 self.require(setup, "Checkout/integration failed")
                 integrated = self.command(["exec", job["vm_name"], "/bin/cat", GUEST_ROOT + "/integration-sha"], directory / "integration-sha", 30, limit=1024)

@@ -19,7 +19,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.home() / "ThoughtStreamCI")
     parser.add_argument("--tart", type=Path)
-    parser.add_argument("--base-vm", default="thoughtstream-ci-base")
+    parser.add_argument("--base-vm", default="thoughtstream-ci-xcode-base")
     parser.add_argument("--start", action="store_true", help="Start or reload only the PR watcher")
     args = parser.parse_args()
     if sys.platform != "darwin":

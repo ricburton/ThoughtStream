@@ -29,17 +29,18 @@ GitHub-hosted workflow remains independent.
 ## Install on the test Mac
 
 Install [Tart](https://tart.run/quick-start/) and clone a trusted macOS image with
-Command Line Tools, Python, and the Tart guest agent. The non-vanilla Cirrus Labs
-base images include those tools. The reference setup uses Tart 2.42.0 and
-`ghcr.io/cirruslabs/macos-tahoe-base:latest`, cloned once as
-`thoughtstream-ci-base`. The watcher only clones that local template and does not
+full Xcode, Python, and the Tart guest agent. Command Line Tools alone do not
+include XCTest; the watcher checks for the XCTest runner before building.
+The reference setup uses Tart 2.42.0 and
+`ghcr.io/cirruslabs/macos-tahoe-xcode:latest`, cloned once as
+`thoughtstream-ci-xcode-base`. The watcher only clones that local template and does not
 automatically refresh it.
 
 ```sh
 mkdir -p ~/ThoughtStreamCI/tools
 # Install Tart here, preserving its signed .app bundle.
 ~/ThoughtStreamCI/tools/tart.app/Contents/MacOS/tart clone \
-  ghcr.io/cirruslabs/macos-tahoe-base:latest thoughtstream-ci-base
+  ghcr.io/cirruslabs/macos-tahoe-xcode:latest thoughtstream-ci-xcode-base
 ```
 
 Copy this directory's Python files to a trusted staging directory on the test
@@ -62,7 +63,7 @@ Default configuration:
 {
   "repo": "ricburton/ThoughtStream",
   "tart_path": "/Users/administrator/ThoughtStreamCI/tools/tart.app/Contents/MacOS/tart",
-  "base_vm": "thoughtstream-ci-base",
+  "base_vm": "thoughtstream-ci-xcode-base",
   "poll_interval_seconds": 300,
   "job_timeout_seconds": 3600
 }
