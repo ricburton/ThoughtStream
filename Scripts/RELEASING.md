@@ -38,6 +38,19 @@ numbers and archives must not be reused or replaced.
 python3 Scripts/Release-Beta.py --publish
 ```
 
+Use `--output-dir /absolute/private/release-artifacts` to keep the final ZIP,
+checksums, manifest and feed outside the default dated Downloads directory.
+The output directory must not already exist. Use `--notes-file /path/to/notes.md`
+to supply the same Markdown, unchanged, for both GitHub release bodies. This
+does not change the embedded Sparkle release notes. For example:
+
+```sh
+python3 Scripts/Release-Beta.py --publish \
+  --work-dir /absolute/private/release-work \
+  --output-dir /absolute/private/release-artifacts \
+  --notes-file /absolute/private/release-notes.md
+```
+
 The command takes a private source snapshot, assembles the app, signs nested code
 inside out with Developer ID and Hardened Runtime, checks bundled tools, submits
 to Apple, staples the ticket, and verifies Gatekeeper acceptance. It then creates

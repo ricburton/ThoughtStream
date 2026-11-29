@@ -178,9 +178,13 @@ def existing_feed():
     return base64.b64decode(data["content"]), data["sha"]
 
 
-def publish(output, archive, appcast, tag, version, build, previous_sha, tools, dmg):
+def publish(output, archive, appcast, tag, version, build, previous_sha, tools, dmg, notes_file=None):
+    supplied_notes = notes_file.read_bytes() if notes_file is not None else None
     notes = output / "release-notes.md"
-    notes.write_text(f"""ThoughtStream {version} beta (build {build})
+    if supplied_notes is not None:
+        notes.write_bytes(supplied_notes)
+    else:
+        notes.write_text(f"""ThoughtStream {version} beta (build {build})
 
 ThoughtStream is a native Mac workspace for coding agents. Open a project folder and follow commands, edits, and replies in one feed. Keep several chats open side by side while you work.
 
@@ -217,11 +221,14 @@ Report problems at https://github.com/{DOWNLOAD_REPOSITORY}/issues. Avoid includ
     # The download people use: only the disk image, on the main repository,
     # marked latest so releases/latest/download/ThoughtStream.dmg always works.
     download_notes = output / "download-notes.md"
-    download_notes.write_text(f"""**[Download ThoughtStream for Mac](https://github.com/{DOWNLOAD_REPOSITORY}/releases/download/{tag}/{dmg.name})**
+    if supplied_notes is not None:
+        download_notes.write_bytes(supplied_notes)
+    else:
+        download_notes.write_text(f"""**[Download ThoughtStream for Mac](https://github.com/{DOWNLOAD_REPOSITORY}/releases/download/{tag}/{dmg.name})**
 
 Open the disk image, drag **ThoughtStream Beta** to **Applications**, then open it.
 
-This build adds local sign-in and session-only API keys for Codex and Claude, with protected account switching and desktop CLI discovery.
+ThoughtStream is a native Mac workspace for coding agents, with saved conversations and side-by-side chats.
 
 For Apple Silicon Macs running macOS 14 or later. Signed and notarized by Apple. Later betas arrive through **ThoughtStream → Check for Updates…** and always ask before installing.
 """)
@@ -247,11 +254,19 @@ For Apple Silicon Macs running macOS 14 or later. Signed and notarized by Apple.
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path,
+                        help="Write final release artifacts to this new directory instead of a dated directory in Downloads")
+    parser.add_argument("--notes-file", type=Path,
+                        help="Use this Markdown file unchanged for both GitHub release bodies")
     parser.add_argument("--prepare-only", action="store_true", help="Compile and assemble without requiring Apple credentials")
     parser.add_argument("--identity", help="Developer ID Application identity; auto-detected if exactly one is installed")
     parser.add_argument("--notary-profile", default="ThoughtStream-Notary")
     parser.add_argument("--publish", action="store_true", help="Publish verified artifacts and signed feed to the beta release repository")
     args = parser.parse_args()
+    if args.notes_file is not None:
+        args.notes_file = args.notes_file.expanduser().resolve()
+        if not args.notes_file.is_file():
+            parser.error("--notes-file must be an existing Markdown file")
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
     work = args.work_dir or Path.home() / "Library/Caches/ThoughtStream-Distribution" / f"beta-{stamp}"
     work.mkdir(parents=True, exist_ok=True)
@@ -289,8 +304,9 @@ def main():
     run(resources / "CodeAnalysis/node", resources / "CodeAnalysis/analyze-code.cjs",
         input='{"source":"const x=1;","language":"javascript"}', text=True)
     receipt = notarize(app, args.notary_profile, work)
-    output = Path.home() / "Downloads" / f"ThoughtStream-Beta-{version}-{build}-{stamp}"
-    output.mkdir(exist_ok=False)
+    output = (args.output_dir.expanduser().resolve() if args.output_dir is not None
+              else Path.home() / "Downloads" / f"ThoughtStream-Beta-{version}-{build}-{stamp}")
+    output.mkdir(parents=True, exist_ok=False)
     archive = output / f"ThoughtStream-{version}-{build}-Apple-Silicon.zip"
     # Sparkle's ZIP contains only the app, preserving symlinks and permissions.
     run("ditto", "-c", "-k", "--keepParent", "--norsrc", "--noextattr", "--zlibCompressionLevel", "9", app, archive)
@@ -320,7 +336,8 @@ def main():
     enclosure = item.find("enclosure")
     run(tools / "sign_update", "--account", KEY_ACCOUNT, "--verify", archive,
         enclosure.attrib["{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"])
-    release_url = publish(output, archive, appcast, tag, version, build, previous_sha, tools, dmg) if args.publish else None
+    release_url = publish(output, archive, appcast, tag, version, build, previous_sha, tools, dmg,
+                          notes_file=args.notes_file) if args.publish else None
     save(work / "release-result.json", {"output": str(output), "archive": str(archive), "release_url": release_url,
                                        "notarized": True, "app_launched": False})
     print(f"\nRelease ready: {archive}\nPublished: {release_url or 'No; pass --publish when ready'}", flush=True)
