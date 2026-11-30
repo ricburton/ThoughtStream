@@ -20,7 +20,7 @@ final class GeminiConnection {
     private var antigravity = false
     private var responseStep: Int?
 
-    static func isAntigravity(_ executable: URL) -> Bool {
+    nonisolated static func isAntigravity(_ executable: URL) -> Bool {
         ["agy", "antigravity"].contains(executable.deletingPathExtension().lastPathComponent)
     }
 
@@ -69,6 +69,14 @@ final class GeminiConnection {
         stripNestedSessionEnvironment(from: &env)
         env["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
         env["NO_COLOR"] = "1"
+        if !isAntigravity(executable) {
+            // Gemini CLI's documented process-scoped OpenTelemetry controls.
+            // Usage statistics are a separate settings.json preference; agy's
+            // telemetry preference is account-scoped, not a CLI setting.
+            env["GEMINI_TELEMETRY_ENABLED"] = "false"
+            env["GEMINI_TELEMETRY_TRACES_ENABLED"] = "false"
+            env["GEMINI_TELEMETRY_LOG_PROMPTS"] = "false"
+        }
         return env
     }
 

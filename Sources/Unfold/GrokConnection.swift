@@ -54,6 +54,19 @@ final class GrokConnection {
         return args
     }
 
+    nonisolated static func subprocessEnvironment(from base: [String: String], executable: URL) -> [String: String] {
+        var environment = base
+        environment["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", environment["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
+        environment["NO_COLOR"] = "1"
+        // Product metrics, session trace uploads, and external OTLP are
+        // independently configurable in the official Grok CLI.
+        for key in ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD",
+                    "GROK_TELEMETRY_MIXPANEL_ENABLED", "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"] {
+            environment[key] = "0"
+        }
+        return environment
+    }
+
     /// Image blocks use the ACP prompt shape. Nil means the caller should send text instead.
     static func promptJSON(prompt: String, attachments: [ChatAttachment]) throws -> String? {
         guard !attachments.isEmpty else { return nil }
@@ -92,6 +105,7 @@ final class GrokConnection {
             let task = Process()
             task.executableURL = executable
             task.arguments = ["models"]
+            task.environment = subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable)
             let output = Pipe(), errors = Pipe()
             task.standardOutput = output
             task.standardError = errors
@@ -143,10 +157,7 @@ final class GrokConnection {
         task.currentDirectoryURL = project
         task.arguments = Self.arguments(model: model, effort: effort, mode: AccessMode.selected, resume: resume,
                                         promptJSON: encoded, attachmentDirectory: attachmentDirectory)
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
-        env["NO_COLOR"] = "1"
-        task.environment = env
+        task.environment = Self.subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable)
         task.standardInput = stdin
         task.standardOutput = stdout
         task.standardError = stderr

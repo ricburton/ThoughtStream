@@ -66,7 +66,7 @@ enum ChatThreadSummary {
                     "--system-prompt", instructions, "--model", model, "--effort", "low"]
         }
         // No user configuration means no inherited MCP servers, plugins or hooks.
-        return ["exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
+        return CodexConnection.privacyArguments + ["exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
                 "--sandbox", "read-only", "--json", "--color", "never", "--model", model,
                 "-c", "model_reasoning_effort=\"low\"", "-c", "features.shell_tool=false",
                 "-c", "features.apply_patch_freeform=false", "-c", "features.multi_agent=false", "-"]

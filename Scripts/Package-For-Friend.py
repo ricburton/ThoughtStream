@@ -186,7 +186,7 @@ Your account, chats and settings stay yours. This download includes no Richard
 account credentials, conversations or project files. Signing in may use an existing
 Codex sign-in on your own Mac. Requests go to the selected AI provider.
 Chat files are stored in ~/Library/Application Support/UnfoldNative/Sessions.
-There is no automatic updater; install a newer copy when Richard sends one.
+Use ThoughtStream > Check for Updates to install new betas. Updates require your approval.
 Some app behavior is still experimental. Report problems to Richard, avoiding
 protocol exports that contain private files or command output.
 
@@ -197,8 +197,6 @@ chats and settings on your Mac so reinstalling does not discard them.
 Bundled versions: ThoughtStream {VERSION} ({BUILD}), Codex 0.164.0, Node 22.23.2, Ruff 0.17.1.
 """
 guide = guide.replace("{VERSION}", version).replace("{BUILD}", build)
-guide = guide.replace("There is no automatic updater; install a newer copy when Richard sends one.",
-                      "Use ThoughtStream > Check for Updates to install new betas. Updates require your approval.")
 (folder / "START HERE.txt").write_text(guide)
 manifest = {
     "created_utc": stamp, "source_snapshot_utc": snapshot_utc,

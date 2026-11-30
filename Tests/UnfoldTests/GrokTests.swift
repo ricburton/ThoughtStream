@@ -171,7 +171,9 @@ final class GrokTests: XCTestCase {
         let url = root.appendingPathComponent("grok.py")
         let script = """
         #!/usr/bin/python3
-        import json, sys, time
+        import json, os, sys, time
+        for name in ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD", "GROK_TELEMETRY_MIXPANEL_ENABLED", "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"]:
+            assert os.environ[name] == "0"
         prompt = sys.stdin.read()
         encoded = None
         if "--prompt-json" in sys.argv:
