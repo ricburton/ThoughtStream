@@ -1,0 +1,174 @@
+import Foundation
+import SwiftUI
+
+struct Account: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var provider: Provider
+    var model: String
+}
+
+enum Role: String, Codable { case user, assistant }
+
+struct Entry: Codable, Identifiable {
+    var id = UUID()
+    var role: Role
+    var text: String
+    var date = Date()
+}
+
+struct ThoughtStream: Codable, Identifiable {
+    var id = UUID()
+    var title: String
+    var accountID: UUID?
+    var signature: String
+    var entries: [Entry] = []
+    var draft = ""
+    var pending = false
+    var error: String?
+}
+
+struct Library: Codable {
+    var accounts: [Account] = []
+    var streams: [ThoughtStream] = []
+
+    static var preview: Library {
+        let examples = [
+            ("Reading room", "OpenAI", "How should a reading list feel on a phone?",
+             "Like a shelf you can carry. Put the book in front, keep the controls quiet, and return the reader to the exact passage they left.",
+             "Start with one saved passage and a margin note. The collection can grow from there."),
+            ("Field notes", "Anthropic", "I’m collecting sounds on a morning walk. What should I listen for?",
+             "Stop at the same corner twice. The first time, listen for the loudest sound. The second time, listen for what fills the space behind it.",
+             "Record the time and one detail you would otherwise forget."),
+            ("Small experiments", "OpenAI", "What’s a small way to test a new idea?",
+             "Give someone the simplest version that lets them make a real choice. Watch where they pause before you ask what they think.",
+             "Write down one thing they understood immediately and one thing they had to ask.")
+        ]
+        return Library(streams: examples.map { title, provider, prompt, reply, closing in
+            ThoughtStream(title: title, signature: provider, entries: [
+                Entry(role: .user, text: prompt),
+                Entry(role: .assistant, text: reply + "\n\n" + closing)
+            ])
+        })
+    }
+}
+
+@MainActor
+final class Workspace: ObservableObject {
+    @Published private(set) var library = Library()
+    @Published private(set) var liveText: [UUID: String] = [:]
+    @Published var notice: String?
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private let file: URL
+    private var canSave = true
+    private let session: URLSession
+
+    init(file: URL = URL.applicationSupportDirectory.appending(path: "ThoughtStream-v1.json"),
+         session: URLSession = .shared) {
+        self.file = file
+        self.session = session
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-preview-fixture") {
+            library = .preview
+            canSave = false
+            return
+        }
+        #endif
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            library = .preview
+            return
+        }
+        do {
+            library = try JSONDecoder().decode(Library.self, from: Data(contentsOf: file))
+            for index in library.streams.indices where library.streams[index].pending {
+                library.streams[index].error = "The previous reply was interrupted. Retry to continue."
+            }
+        } catch {
+            canSave = false
+            notice = "The saved workspace couldn’t be opened. Its file has been preserved."
+        }
+    }
+
+    private func persist() throws {
+        guard canSave else { throw Problem("Workspace storage is unavailable.") }
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(library).write(to: file, options: [.atomic, .completeFileProtection])
+    }
+
+    private func update(_ change: (inout Library) -> Void) throws {
+        let before = library
+        change(&library)
+        do { try persist() }
+        catch { library = before; throw error }
+    }
+
+    func connect(name: String, provider: Provider, model: String, key: String) throws -> UUID {
+        let account = Account(name: name, provider: provider, model: model)
+        let stream = ThoughtStream(title: "New stream", accountID: account.id, signature: name)
+        try Credentials.save(key, for: account.id)
+        do {
+            try update { $0.accounts.append(account); $0.streams.append(stream) }
+        } catch {
+            try? Credentials.remove(account.id)
+            throw error
+        }
+        return stream.id
+    }
+
+    func disconnect(_ account: Account) throws {
+        guard !library.streams.contains(where: { $0.accountID == account.id && tasks[$0.id] != nil }) else {
+            throw Problem("Wait for this account’s active replies to finish.")
+        }
+        try Credentials.remove(account.id)
+        try update { $0.accounts.removeAll { $0.id == account.id } }
+    }
+
+    func newStream(for account: Account) throws -> UUID {
+        let stream = ThoughtStream(title: "New stream", accountID: account.id, signature: account.name)
+        try update { $0.streams.append(stream) }
+        return stream.id
+    }
+
+    func setDraft(_ value: String, id: UUID) {
+        guard let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
+        library.streams[i].draft = value
+        do { try persist() } catch { notice = error.localizedDescription }
+    }
+
+    func send(_ id: UUID) {
+        guard tasks[id] == nil, let i = library.streams.firstIndex(where: { $0.id == id }),
+              let account = library.accounts.first(where: { $0.id == library.streams[i].accountID }) else { return }
+        do {
+            let key = try Credentials.read(account.id)
+            let text = library.streams[i].draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard library.streams[i].pending || !text.isEmpty else { return }
+            try update { library in
+                if !library.streams[i].pending {
+                    if library.streams[i].entries.isEmpty { library.streams[i].title = String(text.prefix(54)) }
+                    library.streams[i].entries.append(Entry(role: .user, text: text))
+                    library.streams[i].draft = ""
+                }
+                library.streams[i].pending = true
+                library.streams[i].error = nil
+            }
+            let history = library.streams[i].entries
+            liveText[id] = ""
+            tasks[id] = Task {
+                defer { tasks[id] = nil; liveText[id] = nil }
+                do {
+                    try await account.provider.stream(key: key, model: account.model, history: history, session: session) { delta in
+                        self.liveText[id, default: ""] += delta
+                    }
+                    let answer = liveText[id] ?? ""
+                    try update {
+                        $0.streams[i].entries.append(Entry(role: .assistant, text: answer))
+                        $0.streams[i].pending = false
+                    }
+                } catch {
+                    library.streams[i].error = error.localizedDescription
+                    do { try persist() } catch { notice = error.localizedDescription }
+                }
+            }
+        } catch { notice = error.localizedDescription }
+    }
+}
