@@ -37,9 +37,71 @@ final class AccountSwitchingTests: XCTestCase {
         XCTAssertTrue(chat.canChangeAccount)
     }
 
+    func testEveryCloudProviderPreservesAnActiveChatWhenChangingKeys() async throws {
+        for provider in AccountProvider.allCases {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let chat = Session(project: directory, thread: "existing-thread", storageRoot: directory,
+                               provider: provider.agent)
+            defer { chat.stop() }
+            chat.turn = "active-turn"
+            try await assertSwitchRejected(chat, directory: directory, provider: provider)
+            XCTAssertEqual(chat.turn, "active-turn")
+        }
+    }
+
+    func testClearingKeysDoesNotStopAnActiveGeminiOrGrokChat() async throws {
+        for provider in [AccountProvider.gemini, .grok] {
+            let previousKey = provider.currentKey
+            defer { provider.currentKey = previousKey }
+            provider.currentKey = "existing-fixture"
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let chat = Session(project: directory, thread: "existing-thread", storageRoot: directory,
+                               provider: provider.agent)
+            defer { chat.stop() }
+            chat.turn = "active-turn"
+            do {
+                _ = try await provider.connect(apiKey: nil, executable: directory.appendingPathComponent("must-not-launch"),
+                    sessions: { [chat] }, configureQueue: { _ in XCTFail("Stopped an active chat") }, status: { _ in })
+                XCTFail("Clearing credentials must wait for the active turn")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("Finish the active"))
+            }
+            XCTAssertEqual(provider.currentKey, "existing-fixture")
+            XCTAssertEqual(chat.turn, "active-turn")
+        }
+    }
+
+    func testExistingGeminiOrGrokSignInClearsOnlyTheSelectedProviderKey() async throws {
+        let oldGemini = AccountProvider.gemini.currentKey, oldGrok = AccountProvider.grok.currentKey
+        defer {
+            AccountProvider.gemini.currentKey = oldGemini
+            AccountProvider.grok.currentKey = oldGrok
+        }
+        AccountProvider.gemini.currentKey = "gemini-fixture"
+        AccountProvider.grok.currentKey = "grok-fixture"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let chat = Session(project: directory, thread: "agy:existing-thread", storageRoot: directory, provider: .gemini)
+        defer { chat.stop() }
+        chat.report(.user, "Keep the original conversation")
+        let history = chat.history
+        var changed: [UUID] = []
+        let result = try await AccountProvider.gemini.connect(apiKey: nil,
+            executable: directory.appendingPathComponent("must-not-launch"), sessions: { [chat] },
+            configureQueue: { changed.append($0.id) }, status: { _ in })
+        XCTAssertNil(AccountProvider.gemini.currentKey)
+        XCTAssertEqual(AccountProvider.grok.currentKey, "grok-fixture")
+        XCTAssertEqual(changed, [chat.id])
+        XCTAssertEqual(chat.thread, "agy:existing-thread")
+        XCTAssertEqual(chat.history, history)
+        XCTAssertTrue(result.contains("Access is checked"), "Readiness must not claim verified OAuth authentication")
+    }
+
     private func assertSwitchRejected(_ chat: Session, directory: URL,
+                                      provider: AccountProvider = .codex,
                                       file: StaticString = #filePath, line: UInt = #line) async throws {
-        let provider = AccountProvider.codex
         let previousKey = provider.currentKey
         defer { provider.currentKey = previousKey }
         provider.currentKey = "existing-account-fixture"

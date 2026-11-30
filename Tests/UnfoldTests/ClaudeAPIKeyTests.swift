@@ -20,13 +20,15 @@ final class ClaudeAPIKeyTests: XCTestCase {
         let base = ["ANTHROPIC_BASE_URL": "https://gateway.invalid", "ANTHROPIC_AUTH_TOKEN": "gateway",
                     "CLAUDE_CODE_OAUTH_TOKEN": "login", "CLAUDE_CODE_USE_VERTEX": "1", "CLAUDECODE": "1", "PATH": "/bin"]
         let env = ClaudeConnection.environment(for: "test-only", inheriting: base)
-        XCTAssertEqual(env, ["ANTHROPIC_BASE_URL": "https://api.anthropic.com", "ANTHROPIC_API_KEY": "test-only", "PATH": "/bin"])
+        XCTAssertEqual(env, ["ANTHROPIC_BASE_URL": "https://api.anthropic.com", "ANTHROPIC_API_KEY": "test-only", "PATH": "/bin"]
+            .merging(ClaudeConnection.privacyEnvironment) { _, optOut in optOut })
     }
 
     func testLocalModePreservesExistingClaudeConfiguration() {
         let base = ["ANTHROPIC_BASE_URL": "https://gateway.invalid", "CLAUDE_CONFIG_DIR": "/custom", "CLAUDECODE": "1"]
         let env = ClaudeConnection.environment(for: nil, inheriting: base)
-        XCTAssertEqual(env, ["ANTHROPIC_BASE_URL": "https://gateway.invalid", "CLAUDE_CONFIG_DIR": "/custom"])
+        XCTAssertEqual(env, ["ANTHROPIC_BASE_URL": "https://gateway.invalid", "CLAUDE_CONFIG_DIR": "/custom"]
+            .merging(ClaudeConnection.privacyEnvironment) { _, optOut in optOut })
     }
 }
 

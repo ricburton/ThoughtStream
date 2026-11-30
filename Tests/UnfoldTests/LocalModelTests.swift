@@ -27,7 +27,7 @@ final class LocalModelTests: XCTestCase {
     func testCustomServerAddressesAreNormalized() {
         XCTAssertEqual(LocalRuntime.custom("192.168.1.20:8080")?.baseURL.absoluteString, "http://192.168.1.20:8080")
         XCTAssertEqual(LocalRuntime.custom(" http://studio.local:1234/v1/ ")?.baseURL.absoluteString, "http://studio.local:1234")
-        XCTAssertEqual(LocalRuntime.custom("192.168.1.20:8080")?.key, "custom:192.168.1.20:8080")
+        XCTAssertEqual(LocalRuntime.custom("192.168.1.20:8080")?.key, "custom:http://192.168.1.20:8080")
         XCTAssertEqual(LocalRuntime.custom("192.168.1.20:8080")?.kind, .openAI)
         XCTAssertNil(LocalRuntime.custom(""))
         XCTAssertNil(LocalRuntime.custom("ftp://example.com"))
@@ -99,7 +99,7 @@ final class LocalModelTests: XCTestCase {
             text += chunk.text; reasoning += chunk.reasoning
         }
         XCTAssertTrue(parser.isDone)
-        _ = parser.finish()
+        _ = try parser.finish()
         XCTAssertEqual(text, "Looking")
         XCTAssertEqual(reasoning, "Check the folder.")
         XCTAssertEqual(parser.reply.toolCalls.count, 1)
@@ -124,13 +124,65 @@ final class LocalModelTests: XCTestCase {
             "data: [DONE]"
         ] { text += try parser.consume(line).text }
         XCTAssertTrue(parser.isDone)
-        _ = parser.finish()
+        _ = try parser.finish()
         XCTAssertEqual(text, "On it. ")
         XCTAssertEqual(parser.reply.toolCalls.map(\.name), ["write_file", "list_directory"])
         XCTAssertEqual(parser.reply.toolCalls[0].id, "call_1")
         XCTAssertEqual(parser.reply.toolCalls[0].arguments["path"] as? String, "notes.txt")
         XCTAssertEqual(parser.reply.toolCalls[0].arguments["content"] as? String, "hi")
         XCTAssertTrue(parser.reply.toolCalls[1].arguments.isEmpty)
+    }
+
+    func testStreamRequiresCompletionAndAnAnswerOrValidFunctionCall() throws {
+        for kind in [LocalRuntime.Kind.ollama, .openAI] {
+            var empty = LocalStreamParser(kind: kind)
+            XCTAssertThrowsError(try empty.finish())
+            var noAnswer = LocalStreamParser(kind: kind)
+            _ = try noAnswer.consume(kind == .ollama ? #"{"done":true}"# : "data: [DONE]")
+            XCTAssertThrowsError(try noAnswer.finish())
+            var partial = LocalStreamParser(kind: kind)
+            _ = try partial.consume(kind == .ollama
+                ? #"{"message":{"content":"An unfinished answer"},"done":false}"#
+                : #"data: {"choices":[{"delta":{"content":"An unfinished answer"}}]}"#)
+            XCTAssertThrowsError(try partial.finish())
+        }
+        var malformedCall = LocalStreamParser(kind: .openAI)
+        _ = try malformedCall.consume(#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write_file","arguments":"{\"path\":"}}]},"finish_reason":"tool_calls"}]}"#)
+        XCTAssertThrowsError(try malformedCall.finish(), "Truncated arguments must never become an empty argument object")
+        var malformedOllama = LocalStreamParser(kind: .ollama)
+        XCTAssertThrowsError(try malformedOllama.consume(#"{"message":{"tool_calls":[{"function":{"name":"write_file","arguments":"{"}}]},"done":true}"#))
+        var finalChoice = LocalStreamParser(kind: .openAI)
+        _ = try finalChoice.consume(#"data: {"choices":[{"delta":{"content":"Complete answer"},"finish_reason":"stop"}]}"#)
+        _ = try finalChoice.finish()
+        XCTAssertEqual(finalChoice.reply.text, "Complete answer", "A terminal choice is sufficient without an extra DONE event")
+    }
+
+    @MainActor
+    func testEmptyAndTruncatedHTTP200TurnsFailWithoutCompletingAnAnswer() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LocalRuntimeStub.self]
+        let network = URLSession(configuration: configuration)
+        defer { network.invalidateAndCancel(); LocalRuntimeStub.reset() }
+        for payload in ["", #"data: {"choices":[{"delta":{"content":"Partial reply"}}]}"# + "\n"] {
+            LocalRuntimeStub.respond = { _, _ in (200, [Data(payload.utf8)]) }
+            let connection = LocalModelConnection(session: network)
+            let finished = expectation(description: "Incomplete response fails")
+            var completion: [String: Any]?
+            var completedAnswers = 0
+            connection.onEvent = { event in
+                if event["method"] as? String == "turn/completed" {
+                    completion = (event["params"] as? [String: Any])?["turn"] as? [String: Any]
+                    finished.fulfill()
+                }
+                if event["method"] as? String == "item/completed" { completedAnswers += 1 }
+            }
+            try connection.send(text: "Hello", images: [], model: LocalModel(runtime: .lmStudio, name: "fixture"),
+                                project: FileManager.default.temporaryDirectory, contextLength: 4096)
+            await fulfillment(of: [finished], timeout: 3)
+            XCTAssertEqual(completion?["status"] as? String, "failed")
+            XCTAssertEqual(completedAnswers, 0)
+            connection.stop()
+        }
     }
 
     @MainActor

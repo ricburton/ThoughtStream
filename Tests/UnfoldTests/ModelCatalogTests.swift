@@ -4,6 +4,23 @@ import XCTest
 
 @MainActor
 final class ModelCatalogTests: XCTestCase {
+    func testAccountChangeDropsOldAvailabilityButKeepsCustomModelsAndOtherProviders() throws {
+        let suite = "ModelCatalogAccountTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let catalog = ModelCatalog(defaults: defaults)
+        try catalog.add(id: "my-private-model", name: "My custom model", for: .gemini)
+        catalog.update([["model": "old-account-only"]], for: .gemini)
+        catalog.update([["model": "grok-account-model"]], for: .grok)
+        catalog.invalidateAvailability(for: .gemini)
+        let restored = ModelCatalog(defaults: defaults)
+        XCTAssertTrue(restored.needsRefresh(for: .gemini))
+        XCTAssertFalse(restored.models(for: .gemini).contains { $0["model"] as? String == "old-account-only" })
+        XCTAssertTrue(restored.models(for: .gemini).contains { $0["model"] as? String == "my-private-model" })
+        XCTAssertTrue(restored.models(for: .grok).contains { $0["model"] as? String == "grok-account-model" })
+        XCTAssertFalse(restored.needsRefresh(for: .grok))
+    }
+
     func testDiscoveryAndCustomModelsSurviveRelaunchAndStayProviderScoped() throws {
         let suite = "ModelCatalogTests-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -15,6 +15,13 @@ extension ClaudeConnection {
         "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"
     ]
+    // Use telemetry-specific switches so the CLI's update behavior is intact.
+    nonisolated static let privacyEnvironment = [
+        "DISABLE_TELEMETRY": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+        "DISABLE_FEEDBACK_COMMAND": "1",
+        "CLAUDE_CODE_ENABLE_TELEMETRY": "0"
+    ]
 
     static func isAuthenticated() async throws -> Bool {
         if sessionAPIKey != nil { return true }
@@ -25,6 +32,7 @@ extension ClaudeConnection {
         return try await Task.detached {
             let task = Process(), output = Pipe()
             task.executableURL = executable; task.arguments = ["auth", "status"]
+            task.environment = environment(for: nil, inheriting: ProcessInfo.processInfo.environment)
             task.standardOutput = output; task.standardError = FileHandle.nullDevice
             try task.run()
             let data = output.fileHandleForReading.readDataToEndOfFile()
@@ -52,7 +60,7 @@ extension ClaudeConnection {
     }
 
     nonisolated static func environment(for apiKey: String?, inheriting base: [String: String]) -> [String: String] {
-        var environment = base
+        var environment = base.merging(privacyEnvironment) { _, optOut in optOut }
         environment.removeValue(forKey: "CLAUDECODE")
         if let apiKey {
             for variable in competingCredentials { environment.removeValue(forKey: variable) }
@@ -82,6 +90,9 @@ extension ClaudeConnection {
     static func signInScript(executable: URL, configDirectory: String? = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]) -> String {
         func quote(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         var script = "#!/bin/zsh\nunset CLAUDECODE\n"
+        for key in privacyEnvironment.keys.sorted() {
+            script += "export \(key)=\(quote(privacyEnvironment[key]!))\n"
+        }
         if let configDirectory { script += "export CLAUDE_CONFIG_DIR=\(quote(configDirectory))\n" }
         script += "exec \(quote(executable.path)) auth login --claudeai\n"
         return script

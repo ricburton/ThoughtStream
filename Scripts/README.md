@@ -1,5 +1,12 @@
 # Local scripts and build utilities
 
+For continuous two-way source sync and isolated macOS/iOS work on the hosted Mac,
+see [MacStadium development handoff](MacStadium.md).
+
+For iOS archive/upload and mandatory TestFlight finalization, use `iOS/dev
+release` or `iOS/dev upload`; see [TestFlight releases](TestFlight.md). Existing
+uploads can be completed with `iOS/dev finalize` without uploading again.
+
 Run commands from the repository root. **`Build-and-Open.command` is the utility
 that builds a new ThoughtStream app.** It calls `swift build -c release`, assembles
 the app bundle, adds tools and resources, and signs and verifies it. This is

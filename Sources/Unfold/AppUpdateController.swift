@@ -15,12 +15,16 @@ final class AppUpdateController: NSObject, SPUUpdaterDelegate, NSMenuItemValidat
         guard Bundle.main.bundleURL.pathExtension == "app",
               Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil else { return }
         controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
+        // Privacy policy, not just a default: an old saved preference must not
+        // enable hardware, language, or usage reporting with update requests.
+        controller?.updater.sendsSystemProfile = false
         controller?.startUpdater()
     }
 
     @objc func checkForUpdates(_ sender: Any?) { controller?.checkForUpdates(sender) }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { controller?.updater.canCheckForUpdates ?? false }
     func allowedChannels(for updater: SPUUpdater) -> Set<String> { ["beta"] }
+    func allowedSystemProfileKeys(for updater: SPUUpdater) -> [String]? { [] }
 
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                  untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {

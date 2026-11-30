@@ -68,6 +68,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     private var styleObserver: NSObjectProtocol?
     private var localObserver: NSObjectProtocol?
     private var localScan: Task<Void, Never>?
+    private var localScanRequested = false
     /// Set by the workspace. Off by default, so a bare settings window never
     /// contacts a local server.
     var scansLocalModelsWhenShown = false
@@ -158,7 +159,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
             localRuntimeRows.topAnchor.constraint(equalTo: runtimes.topAnchor, constant: 2),
             localRuntimeRows.bottomAnchor.constraint(equalTo: runtimes.bottomAnchor, constant: -2)
         ])
-        let heading = text("On this Mac")
+        let heading = text("Model servers")
         heading.font = Typography.interfaceEmphasis
         let rescan = ThemedButton(title: "Look Again", target: self, action: #selector(rescanLocalModels))
         rescan.bezelStyle = .rounded; rescan.font = Typography.interface
@@ -166,7 +167,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         localScanStatus.lineBreakMode = .byTruncatingTail
         let addServer = ThemedButton(title: "Add Server…", target: self, action: #selector(addLocalEndpoint))
         addServer.bezelStyle = .rounded; addServer.font = Typography.interface
-        addServer.toolTip = "Add any OpenAI-compatible server by address, such as MLX or llama.cpp on this Mac or your network."
+        addServer.toolTip = "Connect an OpenAI-compatible server by address, with an optional API key."
         localScanStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let header = NSStackView(views: [heading, NSView(), localScanStatus, addServer, rescan])
         header.orientation = .horizontal; header.alignment = .centerY; header.spacing = 10
@@ -200,14 +201,14 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
             MainActor.assumeIsolated { self?.reloadLocalRuntimes() }
         }
         reloadLocalRuntimes()
-        return page([found, options], note: "Choose Local Model in the sidebar to start a chat. Scanning won’t load models into memory. Local models follow your chat’s file and command permissions.")
+        return page([found, options], note: "Choose Local Model in the sidebar to use these servers. Remote servers receive your messages. API keys stay in memory until you quit. Scanning won’t load models into memory.")
     }
 
     private func reloadLocalRuntimes() {
         for view in localRuntimeRows.arrangedSubviews { localRuntimeRows.removeArrangedSubview(view); view.removeFromSuperview() }
         var rows: [NSView] = []
-        for (index, status) in localModels.statuses.enumerated() where status.isRunning || status.isInstalled || !status.models.isEmpty || status.runtime.key.hasPrefix("custom:") {
-            let detail: String
+        for (index, status) in localModels.statuses.enumerated() where status.isRunning || status.isInstalled || !status.models.isEmpty || status.runtime.isCustomEndpoint {
+            var detail: String
             var controls: [NSView] = []
             if status.isRunning {
                 let names = status.models.map(\.name)
@@ -220,15 +221,22 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
                 let start = ThemedButton(title: "Start", target: self, action: #selector(startLocalRuntime(_:)))
                 start.bezelStyle = .rounded; start.font = Typography.interface; start.tag = index
                 controls = [start]
-            } else if status.runtime.key.hasPrefix("custom:") {
+            } else if status.runtime.isCustomEndpoint {
                 detail = "Not answering at \(status.runtime.baseURL.absoluteString)."
-                let remove = ThemedButton(title: "Remove", target: self, action: #selector(removeLocalEndpoint(_:)))
-                remove.bezelStyle = .rounded; remove.font = Typography.interface; remove.tag = index
-                controls = [remove]
             } else {
                 detail = status.isInstalled
                     ? "Open \(status.runtime.name) and turn on its local server to use its models here."
                     : "\(status.models.count) downloaded model(s) found. Install \(status.runtime.name) to use them."
+            }
+            if status.runtime.isCustomEndpoint {
+                let hasKey = localModels.hasAPIKey(for: status.runtime)
+                detail += hasKey ? " · API key connected" : " · No API key"
+                let key = ThemedButton(title: hasKey ? "Update Key…" : "API Key…", target: self, action: #selector(editLocalEndpointKey(_:)))
+                let remove = ThemedButton(title: "Remove", target: self, action: #selector(removeLocalEndpoint(_:)))
+                for button in [key, remove] {
+                    button.bezelStyle = .rounded; button.font = Typography.interface; button.tag = index
+                }
+                controls += [key, remove]
             }
             rows.append(row(status.runtime.name, detail: detail, controls: controls))
         }
@@ -252,11 +260,17 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     }
 
     private func scanLocalModels() {
+        // Changes to endpoints and keys invalidate the registry's current scan.
+        // Remember a request made while waiting for that stale scan to return.
+        localScanRequested = true
         guard localScan == nil else { return }
         localScanStatus.stringValue = "Looking…"
         localScan = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.localModels.refresh()
+            repeat {
+                self.localScanRequested = false
+                await self.localModels.refresh()
+            } while self.localScanRequested
             self.localScan = nil
             self.reloadLocalRuntimes()
         }
@@ -282,32 +296,60 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         guard let window else { return }
         let alert = NSAlert()
         alert.messageText = "Add a model server"
-        alert.informativeText = "Enter the address of an OpenAI-compatible server, such as MLX or llama.cpp on this Mac or your network. Ollama, LM Studio and Jan on this Mac are found automatically."
+        alert.informativeText = "Connect an OpenAI-compatible server. API keys require HTTPS, except for servers on this Mac. Keys stay in memory until you quit."
         alert.addButton(withTitle: "Add Server"); alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.placeholderString = "192.168.1.20:8080"
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 64))
+        let field = NSTextField(frame: NSRect(x: 0, y: 40, width: 360, height: 24))
+        let key = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        field.placeholderString = "https://server.example/v1"
         field.setAccessibilityLabel("Server address")
+        key.placeholderString = "API key (optional)"
+        key.setAccessibilityLabel("Server API key (optional)")
+        accessory.addSubview(field); accessory.addSubview(key)
+        alert.accessoryView = accessory; alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            defer { key.stringValue = "" }
+            guard response == .alertFirstButtonReturn, let self else { return }
+            do {
+                try self.localModels.addEndpoint(field.stringValue, apiKey: key.stringValue)
+                self.scanLocalModels()
+            } catch {
+                self.localScanStatus.stringValue = error.localizedDescription
+            }
+        }
+    }
+    @objc private func editLocalEndpointKey(_ sender: NSButton) {
+        guard let window, localModels.statuses.indices.contains(sender.tag) else { return }
+        let runtime = localModels.statuses[sender.tag].runtime
+        let alert = NSAlert()
+        alert.messageText = "API key for \(runtime.name)"
+        alert.informativeText = "Keys stay in memory until you quit. A change applies to the next message; a response in progress keeps its current key."
+        alert.addButton(withTitle: "Save Key"); alert.addButton(withTitle: "Cancel")
+        if localModels.hasAPIKey(for: runtime) { alert.addButton(withTitle: "Remove Key") }
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        field.placeholderString = "API key"
+        field.setAccessibilityLabel("Server API key")
         alert.accessoryView = field; alert.window.initialFirstResponder = field
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self else { return }
-            guard let runtime = LocalRuntime.custom(field.stringValue) else {
-                self.localScanStatus.stringValue = "That is not an address such as 192.168.1.20:8080"
-                return
-            }
-            var saved = UserDefaults.standard.stringArray(forKey: LocalRuntime.customEndpointsKey) ?? []
-            let address = runtime.baseURL.absoluteString
-            if !saved.contains(address) { saved.append(address) }
-            UserDefaults.standard.set(saved, forKey: LocalRuntime.customEndpointsKey)
-            self.scanLocalModels()
+            defer { field.stringValue = "" }
+            guard let self, response != .alertSecondButtonReturn else { return }
+            do {
+                if response == .alertFirstButtonReturn {
+                    guard !field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        self.localScanStatus.stringValue = "Enter an API key, or choose Remove Key."
+                        return
+                    }
+                    try self.localModels.setAPIKey(field.stringValue, for: runtime)
+                } else if response == .alertThirdButtonReturn {
+                    try self.localModels.setAPIKey(nil, for: runtime)
+                } else { return }
+                self.scanLocalModels()
+            } catch { self.localScanStatus.stringValue = error.localizedDescription }
         }
     }
     @objc private func removeLocalEndpoint(_ sender: NSButton) {
         guard localModels.statuses.indices.contains(sender.tag) else { return }
-        let address = localModels.statuses[sender.tag].runtime.baseURL.absoluteString
-        let saved = (UserDefaults.standard.stringArray(forKey: LocalRuntime.customEndpointsKey) ?? []).filter {
-            LocalRuntime.custom($0)?.baseURL.absoluteString != address
-        }
-        UserDefaults.standard.set(saved, forKey: LocalRuntime.customEndpointsKey)
+        localModels.removeEndpoint(localModels.statuses[sender.tag].runtime)
         scanLocalModels()
     }
 

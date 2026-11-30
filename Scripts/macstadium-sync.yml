@@ -1,0 +1,46 @@
+# Loaded by: mutagen sync create --configuration-file Scripts/macstadium-sync.yml
+# Working files only. Git history remains on the local Mac; build outputs,
+# machine-specific settings, credentials and signing material stay on each Mac.
+sync:
+  defaults:
+    mode: two-way-safe
+    watch:
+      pollingInterval: 10
+    ignore:
+      vcs: true
+      paths:
+        - .DS_Store
+        - .build
+        - .swiftpm
+        - build
+        - DerivedData
+        - '*.xcarchive'
+        - '*.ipa'
+        - xcuserdata
+        - '*.xcuserstate'
+        - node_modules
+        - .vercel
+        - .wrangler
+        - __pycache__
+        - '*.py[cod]'
+        - '*.log'
+        - .env
+        - .env.*
+        - '!.env.example'
+        - .dev.vars*
+        - '!.dev.vars.example'
+        - '*.p8'
+        - '*.p12'
+        - '*.pfx'
+        - '*.key'
+        - '*.pem'
+        - '*.cer'
+        - '*.certSigningRequest'
+        - '*.mobileprovision'
+        - '*.provisionprofile'
+        - '*.keychain*'
+        - auth.json
+        - credentials.json
+        - .netrc
+        - .npmrc
+        - .pypirc

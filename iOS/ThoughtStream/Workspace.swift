@@ -42,10 +42,17 @@ struct Library: Codable {
              "Record the time and one detail you would otherwise forget."),
             ("Small experiments", "OpenAI", "What’s a small way to test a new idea?",
              "Give someone the simplest version that lets them make a real choice. Watch where they pause before you ask what they think.",
-             "Write down one thing they understood immediately and one thing they had to ask.")
+             "Write down one thing they understood immediately and one thing they had to ask."),
+            ("Sketchbook", "Anthropic", "I have ten minutes to sketch. Where should I start?",
+             "Pick one object on the table and draw the space around it. The gaps between a mug handle and its shadow give you a place to start.",
+             "Turn the page and try the same object from a different angle.")
         ]
-        return Library(streams: examples.map { title, provider, prompt, reply, closing in
-            ThoughtStream(title: title, signature: provider, entries: [
+        // SceneStorage can restore a sample pane before an account has been connected.
+        return Library(streams: examples.enumerated().map { index, example in
+            let (title, provider, prompt, reply, closing) = example
+            let id = UUID(uuid: (0x87, 0xd5, 0x19, 0xeb, 0x58, 0x61, 0x48, 0x57,
+                                 0xb8, 0x1a, 0x76, 0x16, 0x62, 0xb8, 0x78, UInt8(index)))
+            return ThoughtStream(id: id, title: title, signature: provider, entries: [
                 Entry(role: .user, text: prompt),
                 Entry(role: .assistant, text: reply + "\n\n" + closing)
             ])
@@ -57,6 +64,7 @@ struct Library: Codable {
 final class Workspace: ObservableObject {
     @Published private(set) var library = Library()
     @Published private(set) var liveText: [UUID: String] = [:]
+    @Published private(set) var unsavedReplies: [UUID: String] = [:]
     @Published var notice: String?
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private let file: URL
@@ -70,6 +78,10 @@ final class Workspace: ObservableObject {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-preview-fixture") {
             library = .preview
+            if ProcessInfo.processInfo.arguments.contains("-overview-fixture") {
+                library.streams.append(ThoughtStream(title: "Fifth chat", signature: "Sample",
+                    entries: (1...24).map { Entry(role: .assistant, text: "Fifth chat reply \($0)") }))
+            }
             canSave = false
             return
         }
@@ -102,25 +114,61 @@ final class Workspace: ObservableObject {
         catch { library = before; throw error }
     }
 
-    func connect(name: String, provider: Provider, model: String, key: String) throws -> UUID {
+    func connect(name: String, provider: Provider, model: String, key: String, to streamID: UUID? = nil) throws -> UUID {
+        if let streamID { try requireReconnectable(streamID) }
         let account = Account(name: name, provider: provider, model: model)
         let stream = ThoughtStream(title: "New stream", accountID: account.id, signature: name)
         try Credentials.save(key, for: account.id)
         do {
-            try update { $0.accounts.append(account); $0.streams.append(stream) }
+            try update { library in
+                library.accounts.append(account)
+                if let streamID, let index = library.streams.firstIndex(where: { $0.id == streamID }) {
+                    library.streams[index].accountID = account.id
+                    library.streams[index].signature = account.name
+                } else {
+                    library.streams.append(stream)
+                }
+            }
         } catch {
             try? Credentials.remove(account.id)
             throw error
         }
-        return stream.id
+        return streamID ?? stream.id
     }
 
     func disconnect(_ account: Account) throws {
         guard !library.streams.contains(where: { $0.accountID == account.id && tasks[$0.id] != nil }) else {
             throw Problem("Wait for this account’s active replies to finish.")
         }
-        try Credentials.remove(account.id)
+        let before = library
         try update { $0.accounts.removeAll { $0.id == account.id } }
+        do {
+            try Credentials.remove(account.id)
+        } catch {
+            let removalError = error
+            do { try update { $0 = before } }
+            catch { notice = "The key could not be removed and the account could not be restored to storage." }
+            throw removalError
+        }
+    }
+
+    private func requireReconnectable(_ streamID: UUID) throws {
+        guard library.streams.contains(where: { $0.id == streamID }) else { throw Problem("This chat is no longer available.") }
+        guard tasks[streamID] == nil, unsavedReplies[streamID] == nil else {
+            throw Problem("Finish and save this chat’s reply before changing its account.")
+        }
+    }
+
+    func reconnect(_ streamID: UUID, to accountID: UUID) throws {
+        try requireReconnectable(streamID)
+        guard let account = library.accounts.first(where: { $0.id == accountID }) else {
+            throw Problem("This account is no longer connected.")
+        }
+        try update { library in
+            guard let index = library.streams.firstIndex(where: { $0.id == streamID }) else { return }
+            library.streams[index].accountID = account.id
+            library.streams[index].signature = account.name
+        }
     }
 
     func newStream(for account: Account) throws -> UUID {
@@ -136,7 +184,8 @@ final class Workspace: ObservableObject {
     }
 
     func send(_ id: UUID) {
-        guard tasks[id] == nil, let i = library.streams.firstIndex(where: { $0.id == id }),
+        guard tasks[id] == nil, unsavedReplies[id] == nil,
+              let i = library.streams.firstIndex(where: { $0.id == id }),
               let account = library.accounts.first(where: { $0.id == library.streams[i].accountID }) else { return }
         do {
             let key = try Credentials.read(account.id)
@@ -159,16 +208,28 @@ final class Workspace: ObservableObject {
                     try await account.provider.stream(key: key, model: account.model, history: history, session: session) { delta in
                         self.liveText[id, default: ""] += delta
                     }
-                    let answer = liveText[id] ?? ""
-                    try update {
-                        $0.streams[i].entries.append(Entry(role: .assistant, text: answer))
-                        $0.streams[i].pending = false
-                    }
+                    unsavedReplies[id] = liveText[id] ?? ""
+                    saveReply(id)
                 } catch {
                     library.streams[i].error = error.localizedDescription
                     do { try persist() } catch { notice = error.localizedDescription }
                 }
             }
         } catch { notice = error.localizedDescription }
+    }
+
+    /// Retry storage without asking the provider to generate the reply again.
+    func saveReply(_ id: UUID) {
+        guard let answer = unsavedReplies[id], let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
+        do {
+            try update {
+                $0.streams[i].entries.append(Entry(role: .assistant, text: answer))
+                $0.streams[i].pending = false
+                $0.streams[i].error = nil
+            }
+            unsavedReplies[id] = nil
+        } catch {
+            library.streams[i].error = "The reply is ready but couldn’t be saved. Choose Save reply to try again."
+        }
     }
 }

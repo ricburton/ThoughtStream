@@ -47,6 +47,29 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
 
 
+def validate_update_settings(info):
+    """Reject releases that disable signed updates or enable system profiling."""
+    expected = {
+        "SUFeedURL": f"https://raw.githubusercontent.com/{REPOSITORY}/main/appcast.xml",
+        "SUEnableAutomaticChecks": True,
+        "SUEnableSystemProfiling": False,
+        "SUAllowsAutomaticUpdates": False,
+        "SUAutomaticallyUpdate": False,
+        "SURequireSignedFeed": True,
+        "SUVerifyUpdateBeforeExtraction": True,
+    }
+    for key, value in expected.items():
+        actual = info.get(key)
+        if type(actual) is not type(value) or actual != value:
+            raise SystemExit(f"Invalid update setting {key}: expected {value!r}, got {actual!r}")
+    try:
+        public_key = base64.b64decode(info.get("SUPublicEDKey", ""), validate=True)
+    except (ValueError, TypeError):
+        public_key = b""
+    if len(public_key) != 32:
+        raise SystemExit("SUPublicEDKey must be a valid 32-byte Ed25519 public key")
+
+
 def download(url, destination):
     run("curl", "--fail", "--location", "--silent", "--show-error", "--connect-timeout", "20",
         "--max-time", "600", "--retry", "2", "--proto", "=https", url, "-o", destination)
@@ -210,14 +233,6 @@ Report problems at https://github.com/{DOWNLOAD_REPOSITORY}/issues. Avoid includ
     if digest(uploaded) != digest(archive):
         raise SystemExit("Uploaded archive checksum mismatch; release remains a draft")
     run("gh", "release", "edit", tag, "--repo", REPOSITORY, "--draft=false")
-    update = {"message": f"Publish ThoughtStream {version} beta ({build}) update feed",
-              "content": base64.b64encode(appcast.read_bytes()).decode(), "branch": "main"}
-    if previous_sha:
-        update["sha"] = previous_sha
-    request = output / "feed-publish-request.json"
-    save(request, update)
-    run("gh", "api", "--method", "PUT", f"repos/{REPOSITORY}/contents/appcast.xml", "--input", request,
-        "--jq", ".commit.html_url")
     # The download people use: only the disk image, on the main repository,
     # marked latest so releases/latest/download/ThoughtStream.dmg always works.
     download_notes = output / "download-notes.md"
@@ -243,6 +258,15 @@ For Apple Silicon Macs running macOS 14 or later. Signed and notarized by Apple.
     download(f"https://github.com/{REPOSITORY}/releases/download/{tag}/{archive.name}", public_archive)
     if digest(public_archive) != digest(archive):
         raise SystemExit("Public download checksum mismatch")
+    # Expose the update only after both public installation paths are verified.
+    update = {"message": f"Publish ThoughtStream {version} beta ({build}) update feed",
+              "content": base64.b64encode(appcast.read_bytes()).decode(), "branch": "main"}
+    if previous_sha:
+        update["sha"] = previous_sha
+    request = output / "feed-publish-request.json"
+    save(request, update)
+    run("gh", "api", "--method", "PUT", f"repos/{REPOSITORY}/contents/appcast.xml", "--input", request,
+        "--jq", ".commit.html_url")
     public_feed = verification / "appcast.xml"
     download(f"https://raw.githubusercontent.com/{REPOSITORY}/main/appcast.xml?build={build}", public_feed)
     run(tools / "sign_update", "--account", KEY_ACCOUNT, "--verify", public_feed)
@@ -283,6 +307,7 @@ def main():
     if not app.exists() and legacy_app.exists():
         legacy_app.rename(app)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    validate_update_settings(info)
     version, build = info["CFBundleShortVersionString"], info["CFBundleVersion"]
     if args.prepare_only:
         print(f"Prepared {version} ({build}): {app}\nResume with the same --work-dir after Developer ID and notarization credentials are configured.", flush=True)

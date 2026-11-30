@@ -84,6 +84,23 @@ Installation always requires a user choice. An update restart is deferred while
 a session has an active turn or queue worker. There is no launchd installer,
 forced update or automatic development restart. Keep `restarts-paused` in place.
 
+Sparkle system profiling is disabled in the bundle and before the updater starts,
+including when an older saved preference enabled it. The updater also allows no
+system profile fields. The public feed and download URLs carry no user or device
+identifier, and release notes are embedded in the signed feed. Release preparation
+rejects bundles that turn on profiling or remove the signed-update requirements.
+GitHub still receives the ordinary HTTPS requests needed to serve updates.
+
+ThoughtStream has no analytics SDK. Its Codex, Claude and Grok subprocesses disable
+their supported analytics, error/feedback reporting and OpenTelemetry exporters.
+Legacy Gemini launches disable OpenTelemetry and prompt logging, but Gemini's
+separate `privacy.usageStatisticsEnabled` setting and Antigravity's account-level
+telemetry setting remain controlled in those tools; neither has a supported
+per-process override. Claude's telemetry opt-out also disables its feature-flag
+fetching. These options apply when a runtime starts, without stopping existing
+sessions or changing global CLI settings. Provider-side processing and retention
+are governed by the selected provider.
+
 The current release checks prove compilation, tool execution, signing,
 notarization, archive/feed signatures and uploaded-byte integrity. They do not
 launch the main app or prove the interactive update flow. When the user authorizes

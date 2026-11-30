@@ -85,6 +85,15 @@ final class ModelCatalog {
         return now.timeIntervalSince(date) >= 6 * 60 * 60
     }
 
+    /// Account-scoped availability must not survive a credential change. User
+    /// additions and explicit conversation settings belong to the user, though.
+    func invalidateAvailability(for provider: AgentProvider) {
+        discovered.removeValue(forKey: provider)
+        refreshed.removeValue(forKey: provider)
+        defaults?.removeObject(forKey: Self.key(provider, "discovered"))
+        defaults?.removeObject(forKey: Self.key(provider, "refreshed"))
+    }
+
     static func identifier(_ record: [String: Any]) -> String? {
         guard let id = record["model"] as? String ?? record["id"] as? String,
               !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -111,9 +120,12 @@ enum ProviderModelDiscovery {
     /// A fresh transport reads capabilities without attaching to a chat,
     /// submitting a prompt, or changing the running conversation's model.
     static func models(for provider: AgentProvider, executable: URL) async throws -> [[String: Any]] {
-        // Gemini CLI has no account-scoped model-list endpoint. Keep this
-        // release catalog and custom IDs available without starting a chat.
-        if provider == .gemini { return ModelCatalog.geminiRecords }
+        // API-key discovery reads Google's model list without generating a
+        // response. CLI sign-in still uses the release catalog and custom IDs.
+        if provider == .gemini {
+            if let key = GeminiConnection.sessionAPIKey { return try await GeminiConnection.models(apiKey: key) }
+            return ModelCatalog.geminiRecords
+        }
         if provider == .grok { return try await GrokConnection.listModels(executable: executable) }
         if provider == .local {
             await LocalModelRegistry.shared.refresh()

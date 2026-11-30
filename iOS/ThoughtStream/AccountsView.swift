@@ -3,6 +3,7 @@ import SwiftUI
 struct AccountsView: View {
     @EnvironmentObject var workspace: Workspace
     @Environment(\.dismiss) var dismiss
+    var reconnectingStreamID: UUID? = nil
     var open: (UUID) -> Void
     @State private var provider = Provider.openAI
     @State private var name = ""
@@ -22,8 +23,15 @@ struct AccountsView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(account.name).font(.headline)
                                 Text(account.provider.rawValue + " · " + account.model).font(.caption).foregroundStyle(.secondary)
-                                Button("New stream") {
-                                    do { open(try workspace.newStream(for: account)) }
+                                Button(reconnectingStreamID == nil ? "New stream" : "Reconnect chat") {
+                                    do {
+                                        if let reconnectingStreamID {
+                                            try workspace.reconnect(reconnectingStreamID, to: account.id)
+                                            open(reconnectingStreamID)
+                                        } else {
+                                            open(try workspace.newStream(for: account))
+                                        }
+                                    }
                                     catch { self.error = error.localizedDescription }
                                 }
                             }.swipeActions {
@@ -55,9 +63,10 @@ struct AccountsView: View {
                         Button("Check API key") { verify() }
                             .disabled(cleanKey.isEmpty)
                     } else {
-                        Button("Connect and open stream") {
+                        Button(reconnectingStreamID == nil ? "Connect and open stream" : "Connect and return to chat") {
                             do {
-                                let id = try workspace.connect(name: cleanName, provider: provider, model: model, key: cleanKey)
+                                let id = try workspace.connect(name: cleanName, provider: provider, model: model, key: cleanKey,
+                                                               to: reconnectingStreamID)
                                 key = ""
                                 open(id)
                             } catch { self.error = error.localizedDescription }

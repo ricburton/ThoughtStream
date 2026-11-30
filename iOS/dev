@@ -17,8 +17,13 @@ case "${1:-help}" in
     mkdir -p "$build_root/Archives"
     archive_dir=$(mktemp -d "$build_root/Archives/build-XXXXXXXX")
     exec xcodebuild "${common[@]}" -configuration Release -destination 'generic/platform=iOS' -archivePath "$archive_dir/ThoughtStream.xcarchive" -derivedDataPath "$build_root/ReleaseDerivedData" "${signing[@]}" archive ;;
+  release|upload|finalize|status)
+    action=$1
+    shift
+    exec python3 "$project_dir/../Scripts/TestFlight.py" "$action" "$@" ;;
   help|-h|--help)
-    echo 'Usage: thoughtstream-ios {generate|build|test [simulator name]|archive|archive-local}' ;;
+    echo 'Usage: thoughtstream-ios {generate|build|test [simulator name]|archive|archive-local|release|upload|finalize|status}'
+    echo 'Release commands: see Scripts/TestFlight.md or run iOS/dev release --help.' ;;
   *)
     echo "Unknown action: $1" >&2
     exit 2 ;;

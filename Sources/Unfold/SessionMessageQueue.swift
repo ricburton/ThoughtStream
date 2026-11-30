@@ -308,6 +308,32 @@ extension Session {
         return message
     }
 
+    /// Persist the destination before removing the source. The destination is a
+    /// new, disconnected chat, so neither a failed write nor rollback sends it.
+    @discardableResult
+    func transferQueuedChat(_ id: UUID, to destination: Session, settings: InferenceSettings) throws -> Bool {
+        guard destination !== self, destination.queueConnection == nil, destination.outbox.messages.isEmpty else {
+            throw CodexConnection.error("Move this message into a new, disconnected chat.")
+        }
+        guard let message = outbox.messages.first(where: { $0.id == id }),
+              message.state == .queued || message.state == .blocked else { return false }
+        _ = try Self.messageInput(message.text, attachments: message.attachments)
+        destination.loadLocalHistory()
+        let accepted = try destination.outbox.enqueue(text: message.text, attachments: message.attachments, settings: settings)
+        do {
+            try withdrawQueuedChat(id)
+        } catch {
+            // The source is still durable. The caller must not connect or show
+            // this unaccepted destination if withdrawing the source failed.
+            _ = try? destination.outbox.remove(accepted.id)
+            throw error
+        }
+        destination.setInferenceSettings(settings)
+        destination.appendQueuedChat(accepted)
+        destination.onStatus?("Queued Chat")
+        return true
+    }
+
     func markQueueSubmitting(_ id: UUID, baseline: [String]?) throws {
         try Task.checkCancellation()
         try outbox.update(id, state: .submitting, baselineItems: baseline)

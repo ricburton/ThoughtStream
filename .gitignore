@@ -21,6 +21,17 @@ Tooling/CodeAnalysis/node_modules/
 __pycache__/
 *.py[cod]
 *.log
+.dev.vars*
+!.dev.vars.example
+.vercel/
+.wrangler/
+
+# Xcode output and machine-specific state
+DerivedData/
+*.xcarchive/
+*.ipa
+xcuserdata/
+*.xcuserstate
 
 # Provider account files must never be committed
 auth.json

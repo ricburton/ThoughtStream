@@ -19,8 +19,15 @@ final class GeminiConnection {
     private var tools: [String: [String: Any]] = [:]
     private var antigravity = false
     private var responseStep: Int?
+    private var activeAPIKey: String?
+    private var activeAPIRuntime: APIKeyRuntime?
+    private let apiRuntimeRoot: URL
 
-    static func isAntigravity(_ executable: URL) -> Bool {
+    init(apiRuntimeRoot: URL? = nil) {
+        self.apiRuntimeRoot = apiRuntimeRoot ?? Self.apiRuntimeDirectory
+    }
+
+    nonisolated static func isAntigravity(_ executable: URL) -> Bool {
         ["agy", "antigravity"].contains(executable.deletingPathExtension().lastPathComponent)
     }
 
@@ -35,6 +42,9 @@ final class GeminiConnection {
         }
         let paths = [override].compactMap { $0 } + names.flatMap { name in directories.map { $0 + "/" + name } }
         guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            if antigravity == false, sessionAPIKey != nil {
+                throw CodexConnection.error("Gemini API-key connections require Google's Gemini CLI. Install ‘gemini’, then retry your message.")
+            }
             throw CodexConnection.error(antigravity == false
                 ? "This conversation belongs to the legacy Gemini CLI. Install and sign in to ‘gemini’ to resume it, or start a new Gemini chat with Antigravity."
                 : "Install Google's Antigravity CLI, then run ‘agy’ in Terminal to sign in. Return here and retry your message.")
@@ -69,6 +79,14 @@ final class GeminiConnection {
         stripNestedSessionEnvironment(from: &env)
         env["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
         env["NO_COLOR"] = "1"
+        if !isAntigravity(executable) {
+            // Gemini CLI's documented process-scoped OpenTelemetry controls.
+            // Usage statistics are a separate settings.json preference; agy's
+            // telemetry preference is account-scoped, not a CLI setting.
+            env["GEMINI_TELEMETRY_ENABLED"] = "false"
+            env["GEMINI_TELEMETRY_TRACES_ENABLED"] = "false"
+            env["GEMINI_TELEMETRY_LOG_PROMPTS"] = "false"
+        }
         return env
     }
 
@@ -79,6 +97,18 @@ final class GeminiConnection {
         // never get resumed against a different provider's session store.
         var executable = executable
         var resume = resume
+        let apiKey = Self.sessionAPIKey
+        let apiRuntime: APIKeyRuntime?
+        if apiKey != nil {
+            apiRuntime = try Self.apiRuntime(resume: resume, root: apiRuntimeRoot)
+            resume = apiRuntime?.resume
+            if Self.isAntigravity(executable) { executable = try Self.executable(antigravity: false) }
+        } else {
+            guard resume?.hasPrefix(Self.apiSessionPrefix) != true else {
+                throw CodexConnection.error("This Gemini chat uses an API key. Reconnect an API key to resume it, or start a new chat with your existing sign-in.")
+            }
+            apiRuntime = nil
+        }
         if let id = resume {
             let requiresAntigravity = id.hasPrefix("agy:")
             if Self.isAntigravity(executable) != requiresAntigravity {
@@ -116,10 +146,21 @@ final class GeminiConnection {
         task.executableURL = executable; task.currentDirectoryURL = project
         task.arguments = Self.arguments(model: model, mode: AccessMode.selected, resume: resume, antigravity: usesAntigravity)
         if !attachments.isEmpty { task.arguments! += [usesAntigravity ? "--add-dir" : "--include-directories", directory.path] }
-        task.environment = Self.subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable)
-        task.standardInput = stdin; task.standardOutput = stdout; task.standardError = stderr
+        let inheritedEnvironment = ProcessInfo.processInfo.environment
+        var environment = Self.subprocessEnvironment(from: inheritedEnvironment, executable: executable)
+        environment = Self.environment(for: apiKey, runtimeDirectory: apiRuntime?.directory, inheriting: environment)
+        if let apiRuntime {
+            try Self.prepareAPIKeyRuntime(apiRuntime, project: project, systemSettings: Self.systemSettingsURL(in: inheritedEnvironment))
+            for name in ["GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH"] {
+                environment[name] = inheritedEnvironment[name]
+            }
+        }
+        task.environment = environment
+        task.standardInput = stdin; task.standardOutput = stdout
+        task.standardError = apiKey == nil ? stderr : FileHandle.nullDevice
         try beforeLaunch()
         try task.run()
+        activeAPIKey = apiKey; activeAPIRuntime = apiRuntime
         launched = true
         process = task
         antigravity = usesAntigravity; responseStep = nil
@@ -160,12 +201,13 @@ final class GeminiConnection {
         }
     }
 
-    private func receive(_ event: [String: Any]) {
+    private func receive(_ rawEvent: [String: Any]) {
+        let event = ProviderAPIKeyHTTP.redacting(rawEvent, key: activeAPIKey) as! [String: Any]
         onEvent?(["_provider": "gemini", "payload": event])
         if antigravity { receiveAntigravity(event); return }
         switch event["type"] as? String {
         case "init":
-            if let id = event["session_id"] as? String, !id.isEmpty { onSession?(id) }
+            if let id = event["session_id"] as? String, !id.isEmpty { onSession?(activeAPIRuntime?.sessionID(id) ?? id) }
         case "message":
             guard event["role"] as? String == "assistant", let content = event["content"] as? String else { return }
             ConnectivityMonitor.shared.recordNetworkActivity()
@@ -254,10 +296,14 @@ final class GeminiConnection {
             let resultError = result?["error"] as? [String: Any]
             let detail = failure ?? resultError?["message"] as? String ?? (stderr.isEmpty ? "Gemini exited without a successful result (status \(status))." : stderr)
             let command = antigravity ? "agy" : "gemini"
-            turn["error"] = ["message": detail + "\nIf sign-in is required, run ‘\(command)’ in Terminal, then retry. Your model must be available to that account."]
+            let guidance = activeAPIKey == nil
+                ? "\nIf sign-in is required, run ‘\(command)’ in Terminal, then retry. Your model must be available to that account."
+                : "\nCheck the Gemini API key in Settings and the model's availability to that key."
+            turn["error"] = ["message": detail + guidance]
         }
         turnID = nil
         emit("turn/completed", ["turn": turn])
+        activeAPIKey = nil; activeAPIRuntime = nil
     }
 
     func interrupt() {
@@ -266,7 +312,7 @@ final class GeminiConnection {
     }
     func stop() {
         terminateProcess()
-        generation = nil; process = nil; turnID = nil
+        generation = nil; process = nil; turnID = nil; activeAPIKey = nil; activeAPIRuntime = nil
     }
     private func terminateProcess() {
         guard let task = process, task.isRunning else { return }
@@ -276,6 +322,6 @@ final class GeminiConnection {
         }
     }
     private func emit(_ method: String, _ params: [String: Any]) {
-        onEvent?(["method": method, "params": params, "_provider": "gemini"])
+        onEvent?(["method": method, "params": ProviderAPIKeyHTTP.redacting(params, key: activeAPIKey), "_provider": "gemini"])
     }
 }

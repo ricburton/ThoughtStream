@@ -548,7 +548,7 @@ final class Session {
             connection.onSession = { [weak self] in self?.thread = $0; self?.save() }
             gemini = connection; geminiExecutable = executable
             intentionalStop = false; ready = true
-            onModels?(ModelCatalog.geminiRecords)
+            if GeminiConnection.sessionAPIKey == nil { onModels?(ModelCatalog.geminiRecords) }
             onStatus?("Gemini ready · account access checked when sending")
             return
         }
@@ -666,7 +666,7 @@ final class Session {
         let model = try await resolveLocalModel(inferenceSettings.model)
         _ = localConnection()
         ready = true
-        onStatus?("\(model.name) ready on this Mac")
+        onStatus?(model.runtime.isLoopback ? "\(model.name) ready on this Mac" : "\(model.name) ready on \(model.runtime.name)")
     }
     /// Pins a chat with no model yet to the one it will actually use.
     private func resolveLocalModel(_ identifier: String) async throws -> LocalModel {
@@ -732,7 +732,7 @@ final class Session {
             return
         }
         if provider == .grok {
-            try sendGrok(prompt, attachments: attachments, model: model, effort: effort, queuedID: queuedID)
+            try await sendGrok(prompt, attachments: attachments, model: model, effort: effort, queuedID: queuedID)
             return
         }
         if provider == .claude {
@@ -849,12 +849,12 @@ final class Session {
         }
         save()
     }
-    private func sendGrok(_ prompt: String, attachments: [ChatAttachment], model: String?, effort: String?, queuedID: UUID?) throws {
+    private func sendGrok(_ prompt: String, attachments: [ChatAttachment], model: String?, effort: String?, queuedID: UUID?) async throws {
         guard ready, let grok, let executable = grokExecutable else { throw CodexConnection.error("Connect the Grok CLI first.") }
         guard turn == nil else { throw CodexConnection.error("Wait for Grok to finish, or stop the current turn.") }
         let settings = InferenceSettings(model: model ?? inferenceSettings.model, effort: effort ?? inferenceSettings.effort, tier: "default")
         do {
-            try grok.send(prompt, attachments: attachments, executable: executable, project: project,
+            try await grok.send(prompt, attachments: attachments, executable: executable, project: project,
                           model: settings.model, effort: settings.effort, resume: thread) {
                 if let queuedID { try self.markQueueSubmitting(queuedID, baseline: nil) }
             }

@@ -96,6 +96,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private let automaticallyDiscoverModels: Bool
     private var modelRefreshTasks: [AgentProvider: Task<Void, Never>] = [:]
     private var modelRefreshAttempts: [AgentProvider: Date] = [:]
+    private var modelRefreshTokens: [AgentProvider: UUID] = [:]
     private var inferenceSession: Session? {
         if let id = activeColumnID, let column = columnStore[id] { return column.session }
         return session
@@ -524,7 +525,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         providerPicker.selectItem(at: AgentProvider.allCases.firstIndex(of: currentProvider) ?? 0)
         providerPicker.target = self; providerPicker.action = #selector(providerSelected)
         providerPicker.setAccessibilityLabel("Agent provider")
-        providerPicker.toolTip = "Choose Codex, Claude Code, Grok, Gemini, or a model running on this Mac. Existing conversations keep their provider."
+        providerPicker.toolTip = "Choose Codex, Claude Code, Grok, Gemini, or a connected model server. Existing conversations keep their provider."
         model.addItem(withTitle: initial.displayName); model.lastItem?.representedObject = initial.model
         model.target = self; model.action = #selector(modelSelected)
         model.menu?.delegate = self
@@ -1457,18 +1458,22 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private func refreshModels(for provider: AgentProvider, showError: Bool) {
         guard !stopped, modelRefreshTasks[provider] == nil else { return }
         modelRefreshAttempts[provider] = Date()
+        let token = UUID()
+        modelRefreshTokens[provider] = token
         modelRefreshTasks[provider] = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.modelRefreshTasks[provider] = nil
-                if !self.stopped, self.currentProvider == provider {
-                    self.populateModelList(self.modelCatalog.models(for: provider))
+                if self.modelRefreshTokens[provider] == token {
+                    self.modelRefreshTasks[provider] = nil
+                    if !self.stopped, self.currentProvider == provider {
+                        self.populateModelList(self.modelCatalog.models(for: provider))
+                    }
                 }
             }
             do {
                 if provider == .local {
                     await self.localModels.refresh()
-                    guard !self.stopped else { return }
+                    guard !self.stopped, self.modelRefreshTokens[provider] == token else { return }
                     self.modelCatalog.update(self.localModels.records, for: .local)
                     if showError, self.localModels.models.isEmpty {
                         throw CodexConnection.error(self.localModels.statuses.contains(where: \.isRunning)
@@ -1478,25 +1483,30 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                     return
                 }
                 if provider == .gemini {
-                    self.modelCatalog.update(ModelCatalog.geminiRecords, for: .gemini)
+                    let list: [[String: Any]]
+                    if let key = GeminiConnection.sessionAPIKey { list = try await GeminiConnection.models(apiKey: key) }
+                    else { list = ModelCatalog.geminiRecords }
+                    try Task.checkCancellation()
+                    guard !self.stopped, self.modelRefreshTokens[provider] == token else { return }
+                    self.modelCatalog.update(list, for: .gemini)
                     return
                 }
                 if provider == .grok {
                     let executable = try GrokConnection.executable()
                     let list = try await GrokConnection.listModels(executable: executable)
                     try Task.checkCancellation()
-                    guard !self.stopped else { return }
+                    guard !self.stopped, self.modelRefreshTokens[provider] == token else { return }
                     self.modelCatalog.update(list, for: .grok)
                     return
                 }
                 let executable = try provider == .claude ? ClaudeConnection.executable() : CodexExecutable.resolve(allowPrompt: false)
                 let list = try await ProviderModelDiscovery.models(for: provider, executable: executable)
                 try Task.checkCancellation()
-                guard !self.stopped else { return }
+                guard !self.stopped, self.modelRefreshTokens[provider] == token else { return }
                 self.modelCatalog.update(list, for: provider)
             } catch is CancellationError {
             } catch {
-                if showError, !self.stopped, let window = self.window {
+                if showError, !self.stopped, self.modelRefreshTokens[provider] == token, let window = self.window {
                     let alert = NSAlert()
                     alert.messageText = "Couldn’t refresh models"
                     alert.informativeText = error.localizedDescription + "\nYour saved models are still available. Choose Refresh Models to try again."
@@ -1684,11 +1694,29 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         settingsController?.showWindow(sender)
     }
     private func connectAccount(_ provider: AccountProvider, apiKey: String?, status: (String) -> Void) async throws -> String {
-        let executable = try provider == .codex ? CodexExecutable.resolve() : ClaudeConnection.executable()
+        let executable = try provider.executable(forAPIKey: apiKey)
         let result = try await provider.connect(apiKey: apiKey, executable: executable,
                                                 sessions: { self.sessions }, configureQueue: configureQueue, status: status)
+        modelRefreshTokens.removeValue(forKey: provider.agent)
+        modelRefreshTasks.removeValue(forKey: provider.agent)?.cancel()
+        modelRefreshAttempts.removeValue(forKey: provider.agent)
+        modelCatalog.invalidateAvailability(for: provider.agent)
         selectProvider(provider.agent)
-        if focusedColumn.session == nil { newChat(nil) }
+        // API-key and CLI sign-in sessions have separate conversation stores.
+        // Preserve the old chat and offer a new one when changing that route.
+        let sessionPrefix: String?
+        switch provider {
+        case .gemini: sessionPrefix = GeminiConnection.apiSessionPrefix
+        case .grok: sessionPrefix = GrokConnection.apiSessionPrefix
+        default: sessionPrefix = nil
+        }
+        let needsNewChat = sessionPrefix.flatMap { prefix in
+            focusedColumn.session?.thread.map { $0.hasPrefix(prefix) != (apiKey != nil) }
+        } ?? false
+        if focusedColumn.session == nil || needsNewChat {
+            newChat(nil)
+        }
+        if automaticallyDiscoverModels { refreshModels(for: provider.agent, showError: false) }
         return result
     }
     private func selectProvider(_ provider: AgentProvider) {
@@ -1706,7 +1734,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             // A local model needs no executable, sign-in or Internet.
             if session.provider == .local { try await session.connectLocal(); return }
             if session.provider == .gemini {
-                try await session.connect(GeminiConnection.executable())
+                try await session.connect(GeminiConnection.executable(antigravity: GeminiConnection.sessionAPIKey == nil ? nil : false))
                 return
             }
             if session.provider == .grok {
@@ -1750,7 +1778,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     /// the Internet is away, the setting is on, and a model is here.
     private func refreshLocalFallbackOffer() {
         let offer = localModels.usesLocalModelsOffline && ConnectivityMonitor.shared.isOffline
-            ? localModels.preferredModel()?.name : nil
+            ? localModels.preferredModel(offlineOnly: true)?.name : nil
         guard offer != QueuedChatPresentation.localModelName else { return }
         QueuedChatPresentation.localModelName = offer
         discardAllParkedPanes()
@@ -1765,12 +1793,12 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
 
     /// A model that can answer now, starting an installed runtime if none is serving.
     private func availableLocalModel(status: NSTextField? = nil) async -> LocalModel? {
-        if let model = localModels.preferredModel() { return model }
+        if let model = localModels.preferredModel(offlineOnly: true) { return model }
         await localModels.refresh()
-        if let model = localModels.preferredModel() { return model }
-        for runtime in localModels.startableRuntimes() {
+        if let model = localModels.preferredModel(offlineOnly: true) { return model }
+        for runtime in localModels.startableRuntimes(offlineOnly: true) {
             status?.stringValue = "Offline · starting \(runtime.name)…"
-            if await localModels.startRuntime(runtime), let model = localModels.preferredModel() { return model }
+            if await localModels.startRuntime(runtime), let model = localModels.preferredModel(offlineOnly: true) { return model }
         }
         return nil
     }
@@ -1784,14 +1812,12 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                 throw CodexConnection.error("No local model is available. Start Ollama, LM Studio or Jan and download a model, then try again.")
             }
             let context = source.history.filter { $0.queuedMessageID == nil }
-            guard let message = try source.withdrawQueuedChat(id) else { return }
             let chat = Session(project: source.project, title: source.title == "New chat" ? "New chat" : source.title + " · local", storageRoot: self.sessionStorageRoot, provider: .local)
             let settings = InferenceSettings(model: model.identifier, effort: "default", tier: "default")
-            chat.setInferenceSettings(settings)
             chat.importSearchHistory(context)
+            guard try source.transferQueuedChat(id, to: chat, settings: settings) else { return }
             self.sessions.append(chat)
             self.select(self.sessions.count - 1, in: column)
-            try chat.enqueueChat(message.text, attachments: message.attachments, settings: settings)
             self.refreshNavigation(); self.saveWorkspaceState()
         }
     }

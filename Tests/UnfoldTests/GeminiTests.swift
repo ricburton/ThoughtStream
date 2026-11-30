@@ -140,7 +140,7 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(full.suffix(2), ["--resume", "exact-id"])
     }
 
-    func testSubprocessStripsInheritedNestedGeminiCLIEnvironmentVariables() async throws {
+    func testLegacySubprocessStripsNestedSessionAndDisablesTelemetry() async throws {
         let executable = URL(fileURLWithPath: "/usr/local/bin/gemini")
         let sanitized = GeminiConnection.subprocessEnvironment(
             from: [
@@ -149,7 +149,10 @@ final class GeminiTests: XCTestCase {
                 "GEMINI_CLI_IN_SHELL": "1",
                 "GEMINI_CLI_NESTED_SESSION": "1",
                 "GEMINI_CLI_NO_RELAUNCH": "true",
-                "GEMINI_API_KEY": "keep-auth-var"
+                "GEMINI_API_KEY": "keep-auth-var",
+                "GEMINI_TELEMETRY_ENABLED": "true",
+                "GEMINI_TELEMETRY_TRACES_ENABLED": "true",
+                "GEMINI_TELEMETRY_LOG_PROMPTS": "true"
             ],
             executable: executable
         )
@@ -159,6 +162,9 @@ final class GeminiTests: XCTestCase {
         XCTAssertNil(sanitized["GEMINI_CLI_NO_RELAUNCH"])
         XCTAssertEqual(sanitized["GEMINI_API_KEY"], "keep-auth-var")
         XCTAssertEqual(sanitized["NO_COLOR"], "1")
+        for key in ["GEMINI_TELEMETRY_ENABLED", "GEMINI_TELEMETRY_TRACES_ENABLED", "GEMINI_TELEMETRY_LOG_PROMPTS"] {
+            XCTAssertEqual(sanitized[key], "false")
+        }
 
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -173,6 +179,21 @@ final class GeminiTests: XCTestCase {
         }
         let seenNested = try XCTUnwrap(calls.first?["nestedEnv"] as? [String: String])
         XCTAssertTrue(seenNested.isEmpty, "Nested Gemini CLI sentinel variables must not leak into spawned gemini process: \(seenNested)")
+        let seenTelemetry = try XCTUnwrap(calls.first?["telemetryEnv"] as? [String: String])
+        XCTAssertEqual(seenTelemetry, [
+            "GEMINI_TELEMETRY_ENABLED": "false",
+            "GEMINI_TELEMETRY_TRACES_ENABLED": "false",
+            "GEMINI_TELEMETRY_LOG_PROMPTS": "false"
+        ], "The launched CLI must receive the telemetry opt-outs")
+    }
+
+    func testAntigravityDoesNotReceiveUnsupportedTelemetryOverrides() {
+        let base = ["GEMINI_API_KEY": "keep-auth-var", "GEMINI_TELEMETRY_ENABLED": "inherited"]
+        let environment = GeminiConnection.subprocessEnvironment(from: base, executable: URL(fileURLWithPath: "/usr/local/bin/agy"))
+        XCTAssertEqual(environment["GEMINI_API_KEY"], "keep-auth-var")
+        XCTAssertEqual(environment["GEMINI_TELEMETRY_ENABLED"], "inherited")
+        XCTAssertNil(environment["GEMINI_TELEMETRY_TRACES_ENABLED"])
+        XCTAssertNil(environment["GEMINI_TELEMETRY_LOG_PROMPTS"])
     }
 
     private func temporaryDirectory() throws -> URL {
@@ -195,8 +216,9 @@ final class GeminiTests: XCTestCase {
         prompt = sys.stdin.read()
         images = re.findall(r'@"([^"\\n]+)"', prompt)
         nested = {k: v for k, v in os.environ.items() if k == 'GEMINI_CLI' or k.startswith('GEMINI_CLI_')}
+        telemetry = {k: v for k, v in os.environ.items() if k in ('GEMINI_TELEMETRY_ENABLED', 'GEMINI_TELEMETRY_TRACES_ENABLED', 'GEMINI_TELEMETRY_LOG_PROMPTS')}
         with open('calls.jsonl', 'a') as log:
-            log.write(json.dumps({'arguments': sys.argv[1:], 'prompt': prompt, 'imageExists': bool(images) and os.path.isfile(images[0]), 'nestedEnv': nested}) + '\\n')
+            log.write(json.dumps({'arguments': sys.argv[1:], 'prompt': prompt, 'imageExists': bool(images) and os.path.isfile(images[0]), 'nestedEnv': nested, 'telemetryEnv': telemetry}) + '\\n')
         def emit(value):
             print(json.dumps(value, ensure_ascii=False), flush=True)
         emit({'type': 'init', 'session_id': 'fixture-session', 'model': sys.argv[sys.argv.index('--model') + 1]})

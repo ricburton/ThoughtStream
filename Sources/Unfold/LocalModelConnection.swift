@@ -53,10 +53,13 @@ final class LocalModelConnection {
         messages = kept.reversed()
     }
 
-    static func systemPrompt(project: URL, tools: Bool, date: Date = Date()) -> String {
+    static func systemPrompt(project: URL, tools: Bool, date: Date = Date(), onThisMac: Bool = true) -> String {
         let day = date.formatted(date: .complete, time: .omitted)
+        let location = onThisMac
+            ? "You are a capable assistant running locally on the user's Mac inside ThoughtStream. No cloud service is involved, and you work with no Internet connection."
+            : "You are a capable assistant inside ThoughtStream, using the user's configured model server. Tools execute on the user's Mac; the model server may be remote."
         var text = """
-        You are a capable assistant running locally on the user's Mac inside ThoughtStream. No cloud service is involved, and you work with no Internet connection.
+        \(location)
         Today is \(day). The working folder is \(project.path). The system is macOS \(ProcessInfo.processInfo.operatingSystemVersionString).
 
         """
@@ -79,13 +82,13 @@ final class LocalModelConnection {
         let turn = UUID().uuidString
         turnID = turn
         emit("turn/started", ["turn": ["id": turn]])
+        let client = LocalModelClient(runtime: model.runtime, session: session)
         task = Task { @MainActor [weak self] in
-            await self?.run(turn: turn, model: model, project: project, contextLength: contextLength)
+            await self?.run(turn: turn, model: model, project: project, contextLength: contextLength, client: client)
         }
     }
 
-    private func run(turn: String, model: LocalModel, project: URL, contextLength: Int) async {
-        let client = LocalModelClient(runtime: model.runtime, session: session)
+    private func run(turn: String, model: LocalModel, project: URL, contextLength: Int, client: LocalModelClient) async {
         let toolbox = LocalToolbox(project: project)
         toolbox.emit = { [weak self] method, params in self?.emit(method, params) }
         toolbox.approve = { [weak self] call, summary in await self?.requestApproval(call, summary: summary) ?? false }
@@ -99,7 +102,7 @@ final class LocalModelConnection {
             for _ in 0..<Self.maximumSteps {
                 try Task.checkCancellation()
                 let itemID = UUID().uuidString
-                let prompt = [LocalChatMessage.system(Self.systemPrompt(project: project, tools: useTools))] + messages
+                let prompt = [LocalChatMessage.system(Self.systemPrompt(project: project, tools: useTools, onThisMac: model.runtime.isLoopback))] + messages
                 let request = try client.chatRequest(model: model.inferenceName, messages: prompt,
                                                      tools: useTools ? LocalToolbox.schemas : [], contextLength: context)
                 let reply: LocalReply

@@ -20,3 +20,29 @@ Use the strongest compatible model actually available to the account; report
 newer flagships that the runtime does not yet expose rather than claiming access.
 Keep explicit conversation choices and historical test fixtures intact. This
 policy does not authorize app restarts or automatic model downloads.
+
+# MacStadium development handoff
+
+This working tree syncs bidirectionally to
+`thoughtstream-macstadium:/Users/administrator/Projects/ThoughtStream-Live`.
+Use that live directory for remote work; the older remote `Projects/ThoughtStream`
+checkout is separate. Run `python3 Scripts/MacStadium.py status` before handoff.
+The `shell`, `build`, `ios-build`, and `test` subcommands flush and verify sync;
+builds/tests use isolated snapshots. Git operations belong on the local Mac;
+the live remote tree has no `.git`. Conflicting edits require manual resolution.
+See `Scripts/MacStadium.md` for operation, exclusions and recovery.
+
+# iOS TestFlight release completion
+
+Every iOS build pushed to App Store Connect must complete the TestFlight
+finalization step. Use `iOS/dev release` or `iOS/dev upload`, which call
+`Scripts/TestFlight.py`; an upload success alone is not a completed release.
+For an existing upload, use `iOS/dev finalize` with its exact version and build
+number, or resume its saved receipt. Wait for processing, verify assignment to
+the intended group (currently IP), submit Beta App Review when that group is
+external and review is needed, and verify Apple's resulting state. Do not infer
+external review is needed from "Ready to Submit" alone. Report submission,
+Apple approval, and tester availability separately. Preserve the receipt and
+report pending/failed steps; never silently repeat an uncertain upload.
+See `Scripts/TestFlight.md`. This rule does not authorize a public App Store
+release or any macOS app restart.
