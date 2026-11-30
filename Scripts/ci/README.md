@@ -31,9 +31,12 @@ GitHub-hosted workflow remains independent.
 Install [Tart](https://tart.run/quick-start/) and clone a trusted macOS image with
 full Xcode, Python, and the Tart guest agent. Command Line Tools alone do not
 include XCTest; the watcher checks for the XCTest runner before building.
-The reference setup uses Tart 2.42.0 and
-`ghcr.io/cirruslabs/macos-tahoe-xcode:latest`, cloned once as
-`thoughtstream-ci-xcode-base`. The watcher only clones that local template and does not
+The reference setup uses Tart 2.42.0 and a local template named
+`thoughtstream-ci-xcode-base`. On the remote Mac, this template was built from
+the Tahoe base image with a verified copy of the Mac's Xcode 27.2 installation;
+an XCTest probe passed inside the template before use. No host shares are
+attached to PR jobs. Alternatively, the prebuilt full-Xcode image below provides
+the required tools. The watcher only clones the local template and does not
 automatically refresh it.
 
 ```sh
