@@ -24,15 +24,19 @@ final class LayoutTests: XCTestCase {
             XCTAssertLessThan(welcomeRect.maxY, root.bounds.height)
             let pickers = all.compactMap { $0 as? NSPopUpButton }.filter { ["Model", "Reasoning effort", "Speed"].contains($0.accessibilityLabel() ?? "") }
             XCTAssertEqual(pickers.count, 3)
+            let chats = try XCTUnwrap(all.compactMap { $0 as? NSTextField }.first { $0.stringValue == "Chats" })
+            let models = try XCTUnwrap(all.compactMap { $0 as? NSTextField }.first { $0.stringValue == "Models" })
+            let chatsHeading = chats.convert(chats.bounds, to: root)
+            let modelsHeading = models.convert(models.bounds, to: root)
+            XCTAssertLessThan(modelsHeading.maxY, chatsHeading.minY)
             for picker in pickers {
                 let rect = picker.convert(picker.bounds, to: root)
                 XCTAssertFalse(picker.isHiddenOrHasHiddenAncestor)
                 XCTAssertGreaterThan(rect.width, 60)
                 XCTAssertGreaterThanOrEqual(rect.minX, 0)
                 XCTAssertLessThan(rect.maxX, 280)
-                let chats = try XCTUnwrap(all.compactMap { $0 as? NSTextField }.first { $0.stringValue == "Chats" })
-                let heading = chats.convert(chats.bounds, to: root)
-                XCTAssertGreaterThan(rect.minY, heading.maxY)
+                XCTAssertGreaterThanOrEqual(rect.minY, 0)
+                XCTAssertLessThan(rect.maxY, modelsHeading.minY)
                 XCTAssertLessThan(rect.maxY, root.bounds.height)
             }
         }

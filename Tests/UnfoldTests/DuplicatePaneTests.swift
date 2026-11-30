@@ -47,6 +47,8 @@ final class SingleChatIdentityTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let chats = (0..<2).map { Session(project: root, title: "Chat \($0)", storageRoot: root) }
+        // The sidebar lists started conversations; empty drafts live only in panes.
+        for (index, chat) in chats.enumerated() { chat.report(.user, "Start chat \(index)") }
         let workspace = WorkspaceWindow(restoredSessions: chats, stateStore: WorkspaceStateStore(url: root.appendingPathComponent("workspace.json")))
         defer { workspace.stopAll(); workspace.window?.close() }
         let original = columns(workspace)
@@ -55,6 +57,7 @@ final class SingleChatIdentityTests: XCTestCase {
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let sidebar = try XCTUnwrap(descendants(try XCTUnwrap(workspace.window?.contentView))
             .compactMap { $0 as? NSTableView }.first { $0.accessibilityLabel() == "Chats" })
+        XCTAssertEqual(sidebar.numberOfRows, 2)
         let row = try XCTUnwrap((0..<sidebar.numberOfRows).first {
             (workspace.tableView(sidebar, viewFor: nil, row: $0) as? NSTableCellView)?.textField?.stringValue == chats[0].sidebarTitle
         })

@@ -163,7 +163,7 @@ final class BreatheStyleTests: XCTestCase {
         XCTAssertEqual(addAction.shortcutTitle, "⌘N")
         XCTAssertFalse(settingsAction.isIconOnly)
         XCTAssertEqual(settingsAction.title, "Settings")
-        XCTAssertGreaterThanOrEqual(settingsAction.bounds.width, 136)
+        XCTAssertEqual(settingsAction.bounds.width, settingsAction.intrinsicContentSize.width, accuracy: 0.5)
         XCTAssertEqual(settingsAction.bounds.height, newChat.bounds.height)
         XCTAssertEqual(settingsAction.bounds.height, addAction.bounds.height)
         XCTAssertEqual(settingsAction.action, #selector(WorkspaceWindow.showSettings(_:)))
