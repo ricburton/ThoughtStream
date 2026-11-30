@@ -15,9 +15,10 @@ Inside each disposable VM it fetches and verifies both exact revisions, merges
 the contribution into its target revision, prepares the pinned source tools,
 runs the Swift tests, and builds the release executable. A failed test suite does
 not suppress the release compilation. Passing requires a successful test
-command, a nonempty XML report with executed tests and no failures, and a
-successful release build. Logs distinguish merge, preparation, test, build, and
-infrastructure failures.
+command, verified nonzero test counts with no failures, and a successful release
+build. Counts come from the XML report or XCTest's complete run summary when
+the toolchain does not emit XML for serial XCTest. Logs distinguish merge,
+preparation, test, build, and infrastructure failures.
 
 The VM is stopped and deleted after the run. No host directory, clipboard,
 audio, USB accessory, GitHub token, or personal account is attached. Networking

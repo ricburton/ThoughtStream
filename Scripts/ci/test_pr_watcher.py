@@ -26,6 +26,20 @@ def result(code=0, timed_out=False):
     return {"returncode": code, "timed_out": timed_out, "interrupted": False, "truncated": False, "log": "fixture.log"}
 
 
+def xctest_output(outcomes=("passed",), reported=None):
+    reported = outcomes.count("failed") if reported is None else reported
+    skipped = outcomes.count("skipped")
+    lines = ["Test Suite 'All tests' started at 2026-11-30 15:00:00.000."]
+    for index, outcome in enumerate(outcomes):
+        lines.append("Test Case '-[ProbeTests.ProbeTests test{}]' {} (0.001 seconds).".format(index, outcome))
+    state = "failed" if reported else "passed"
+    lines.append("Test Suite 'All tests' {} at 2026-11-30 15:00:01.000.".format(state))
+    skip_text = "{} tests skipped and ".format(skipped) if skipped else ""
+    lines.append("\t Executed {} tests, with {}{} failures (0 unexpected) in 1.000 (1.000) seconds".format(len(outcomes), skip_text, reported))
+    lines.append("Test run with 0 tests in 0 suites passed after 0.001 seconds.")
+    return ("\n".join(lines) + "\n").encode()
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -160,8 +174,51 @@ class EvidenceTests(unittest.TestCase):
             watcher.parse_test_report(b'<!DOCTYPE a [<!ENTITY x "secret">]><testsuite><testcase name="&x;"/></testsuite>')
 
 
+class XCTestEvidenceTests(unittest.TestCase):
+    def test_complete_pass_ignores_trailing_swift_testing_zero(self):
+        counts = watcher.parse_xctest_log(xctest_output())
+        self.assertEqual((counts["total"], counts["executed"], counts["passed"], counts["failures"]), (1, 1, 1, 0))
+
+    def test_counts_failed_cases_separately_from_assertions(self):
+        counts = watcher.parse_xctest_log(xctest_output(("passed", "failed", "skipped"), reported=6))
+        self.assertEqual((counts["total"], counts["executed"], counts["skipped"]), (3, 2, 1))
+        self.assertEqual((counts["failures"], counts["reported_failures"]), (1, 6))
+        self.assertEqual(len(counts["failed_tests"]), 1)
+
+    def test_missing_completion_is_rejected(self):
+        with self.assertRaises(ValueError):
+            watcher.parse_xctest_log(xctest_output().split(b"Test Suite 'All tests' passed")[0])
+
+    def test_missing_case_or_duplicate_case_is_rejected(self):
+        log = xctest_output(("passed", "passed"))
+        for invalid in (log.replace(b"test1", b"test0"), log.replace(b"Executed 2 tests", b"Executed 3 tests")):
+            with self.assertRaises(ValueError):
+                watcher.parse_xctest_log(invalid)
+
+    def test_zero_and_all_skipped_are_rejected(self):
+        for outcomes in ((), ("skipped",)):
+            with self.assertRaises(ValueError):
+                watcher.parse_xctest_log(xctest_output(outcomes))
+
+    def test_ambiguous_runs_and_truncation_are_rejected(self):
+        log = xctest_output()
+        for invalid in (log + log, log + b"[CI output truncated]"):
+            with self.assertRaises(ValueError):
+                watcher.parse_xctest_log(invalid)
+
+    def test_inconsistent_summary_is_rejected(self):
+        log = xctest_output(("failed",))
+        with self.assertRaises(ValueError):
+            watcher.parse_xctest_log(log.replace(b"All tests' failed", b"All tests' passed"))
+        with self.assertRaises(ValueError):
+            watcher.parse_xctest_log(xctest_output(("passed",), reported=1))
+
+    def test_crlf_is_supported(self):
+        self.assertEqual(watcher.parse_xctest_log(xctest_output().replace(b"\n", b"\r\n"))["passed"], 1)
+
+
 class PipelineTests(Fixture):
-    def pipeline(self, test_code=0, build_code=0, report=REPORT, transport_timeout=False, prepare_code=0):
+    def pipeline(self, test_code=0, build_code=0, report=REPORT, transport_timeout=False, prepare_code=0, xctest=None, truncated=False):
         job = self.job()
         directory = self.root / "fixture"
         directory.mkdir()
@@ -169,7 +226,11 @@ class PipelineTests(Fixture):
         stages = []
         def stage(name, *_args):
             stages.append(name)
-            return result({"prepare": prepare_code, "test": test_code, "build": build_code}[name], name == "test" and transport_timeout)
+            if name == "test" and xctest is not None:
+                (directory / "test.log").write_bytes(xctest)
+            value = result({"prepare": prepare_code, "test": test_code, "build": build_code}[name], name == "test" and transport_timeout)
+            value["truncated"] = name == "test" and truncated
+            return value
         def command(args, log, *_args, **_kwargs):
             log.write_bytes(report)
             return result()
@@ -211,6 +272,32 @@ class PipelineTests(Fixture):
         self.assertEqual(stages[-1], "build")
         self.assertEqual(output["status"], "test_failed")
         self.assertIn("no executed tests", output["test_report_error"])
+
+    def test_complete_xctest_fallback_passes_without_xml(self):
+        output, _ = self.pipeline(report=b"cat: no such file", xctest=xctest_output())
+        self.assertEqual(output["status"], "passed")
+        self.assertEqual(output["test_evidence_source"], "xctest_log")
+        self.assertIsNone(output["test_report_error"])
+
+    def test_xctest_failures_remain_failures_and_build_runs(self):
+        output, stages = self.pipeline(test_code=1, report=b"<testsuites/>", xctest=xctest_output(("failed",), reported=6))
+        self.assertEqual(output["status"], "test_failed")
+        self.assertEqual(output["test_counts"]["failures"], 1)
+        self.assertEqual(stages[-1], "build")
+
+    def test_nonzero_exit_cannot_pass_with_successful_log(self):
+        output, _ = self.pipeline(test_code=1, report=b"", xctest=xctest_output())
+        self.assertEqual(output["status"], "test_failed")
+
+    def test_truncated_output_cannot_pass_with_xml(self):
+        output, _ = self.pipeline(xctest=xctest_output(), truncated=True)
+        self.assertEqual(output["status"], "test_failed")
+        self.assertIsNone(output["test_counts"])
+
+    def test_truncated_output_cannot_pass_with_xctest(self):
+        output, _ = self.pipeline(report=b"", xctest=xctest_output(), truncated=True)
+        self.assertEqual(output["status"], "test_failed")
+        self.assertIsNone(output["test_counts"])
 
     def test_independent_build_failure_and_success(self):
         output, _ = self.pipeline(build_code=1)

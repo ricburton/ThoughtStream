@@ -402,6 +402,37 @@ def parse_test_report(data):
     return {"total": len(cases), "executed": len(cases) - skipped, "skipped": skipped, "failures": failures, "errors": errors}
 
 
+def parse_xctest_log(data):
+    """Validate a complete serial XCTest run when SwiftPM emits no XML."""
+    if len(data) > 64 * 1024 * 1024 or b"[CI output truncated]" in data:
+        raise ValueError("XCTest output was truncated")
+    text = data.decode("utf-8", errors="replace")
+    starts = list(re.finditer(r"^Test Suite 'All tests' started at [^\r\n]+\r?$", text, re.M))
+    summaries = list(re.finditer(
+        r"^Test Suite 'All tests' (passed|failed) at [^\r\n]+\r?\n"
+        r"[ \t]+Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?"
+        r"(\d+) failures? \((\d+) unexpected\) in [^\r\n]+", text, re.M))
+    if len(starts) != 1 or len(summaries) != 1 or starts[0].end() >= summaries[0].start():
+        raise ValueError("Missing or ambiguous complete XCTest run")
+    summary = summaries[0]
+    state, total, skipped, reported, unexpected = summary.groups()
+    total, skipped, reported, unexpected = int(total), int(skipped or 0), int(reported), int(unexpected)
+    pattern = r"^Test Case '([^'\r\n]+)' (passed|failed|skipped) \([^\r\n]+\)\.\r?$"
+    cases = re.findall(pattern, text[starts[0].end():summary.start()], re.M)
+    if len(cases) != total or len(re.findall(pattern, text, re.M)) != total or len({name for name, _ in cases}) != total:
+        raise ValueError("XCTest case records do not match the completed summary")
+    failed = [name for name, result in cases if result == "failed"]
+    if sum(result == "skipped" for _, result in cases) != skipped or total - skipped <= 0:
+        raise ValueError("XCTest report contains no executed tests or inconsistent skips")
+    if unexpected > reported or reported < len(failed) or bool(reported) != bool(failed):
+        raise ValueError("XCTest failure counts are inconsistent")
+    if (state == "passed") != (reported == 0):
+        raise ValueError("XCTest completion state contradicts its failure counts")
+    return {"total": total, "executed": total - skipped, "skipped": skipped,
+            "passed": total - skipped - len(failed), "failures": len(failed),
+            "errors": unexpected, "reported_failures": reported, "failed_tests": failed}
+
+
 class Runner:
     def __init__(self, root, config, store=None, stop=None):
         self.root, self.config, self.store = Path(root), config, store
@@ -443,14 +474,25 @@ class Runner:
             raise RuntimeError("Test transport interrupted")
         report_result = self.command(["exec", job["vm_name"], "/bin/cat", GUEST_ROOT + "/results.xml"],
                                      directory / "results.xml", 30, limit=8 * 1024 * 1024)
-        counts, report_error = None, None
+        counts, report_error, evidence_source = None, None, None
         try:
             self.require(report_result, "Missing test report")
             if report_result["truncated"]:
                 raise ValueError("Test report exceeded size limit")
             counts = parse_test_report((directory / "results.xml").read_bytes())
-        except (RuntimeError, ValueError, ET.ParseError) as error:
+            evidence_source = "xunit"
+        except (RuntimeError, ValueError, OSError, ET.ParseError) as error:
             report_error = str(error)
+            try:
+                if tests["truncated"]:
+                    raise ValueError("XCTest output was truncated")
+                counts = parse_xctest_log((directory / "test.log").read_bytes())
+                evidence_source, report_error = "xctest_log", None
+            except (ValueError, OSError) as fallback_error:
+                report_error += "; XCTest fallback: " + str(fallback_error)
+        if tests["truncated"]:
+            counts, evidence_source = None, None
+            report_error = "Test output exceeded its size limit"
         # Always compile the release after an ordinary test failure/guest timeout.
         build = self.stage("build", job, directory, deadline)
         if build["timed_out"] or build["interrupted"]:
@@ -459,7 +501,8 @@ class Runner:
         build_ok = build["returncode"] == 0
         status = "passed" if test_ok and build_ok else ("test_and_build_failed" if not test_ok and not build_ok else "test_failed" if not test_ok else "build_failed")
         return {"status": status, "retryable": False, "tests": tests, "test_counts": counts,
-                "test_report_error": report_error, "prepare": prepared, "build": build, "log_directory": str(directory)}
+                "test_report_error": report_error, "test_evidence_source": evidence_source,
+                "prepare": prepared, "build": build, "log_directory": str(directory)}
 
     def cleanup(self, vm_name, directory):
         if not VM_NAME.fullmatch(vm_name):
