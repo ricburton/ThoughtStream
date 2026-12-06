@@ -12,6 +12,19 @@ Other chats may be editing this checkout. Use `Scripts/Build-Isolated.sh` or a
 private source snapshot and build directory; preserve unrelated changes. Test
 fixtures may start isolated local Codex runtimes without opening the main app.
 
+At every significant project milestone, commit the completed work and push it
+to GitHub in the same session. Verify the remote branch and commit and give the
+user a link. When branches have diverged, preserve both histories and back up
+the tested source on a named branch. Pair every significant iOS milestone with
+a TestFlight build for the user's existing tester account, as described below.
+
+For every completed iOS app change, increment the iOS build number in
+`iOS/project.yml` and the Xcode project, test the changed app, and upload the
+new build to TestFlight. Ensure the build is available to the user's existing
+tester account. Verify availability in the tester group or from Apple's
+build-specific “available to test” notification. If distribution is blocked,
+report the build number, its Apple processing status, and the remaining step.
+
 The user wants models kept on the latest, most capable available releases.
 When maintaining model defaults or catalogs, check every supported provider's
 current official documentation and the installed runtime's model availability.

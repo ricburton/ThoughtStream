@@ -10,11 +10,20 @@ struct Account: Codable, Identifiable {
 
 enum Role: String, Codable { case user, assistant }
 
+struct ModelLogEvent: Codable, Identifiable {
+    var id = UUID()
+    var time = Date()
+    let message: String
+}
+
 struct Entry: Codable, Identifiable {
     var id = UUID()
     var role: Role
     var text: String
     var date = Date()
+    var citations: [WebCitation]?
+    var claudeContent: Data?
+    var modelLog: [ModelLogEvent]?
 }
 
 struct ThoughtStream: Codable, Identifiable {
@@ -26,6 +35,12 @@ struct ThoughtStream: Codable, Identifiable {
     var draft = ""
     var pending = false
     var error: String?
+    var isClosed: Bool?
+    var webResearch: Bool?
+
+    var usesWebResearch: Bool { webResearch ?? true }
+
+    var needsAccount: Bool { accountID == nil && entries.isEmpty }
 }
 
 struct Library: Codable {
@@ -42,10 +57,17 @@ struct Library: Codable {
              "Record the time and one detail you would otherwise forget."),
             ("Small experiments", "OpenAI", "What’s a small way to test a new idea?",
              "Give someone the simplest version that lets them make a real choice. Watch where they pause before you ask what they think.",
-             "Write down one thing they understood immediately and one thing they had to ask.")
+             "Write down one thing they understood immediately and one thing they had to ask."),
+            ("Sketchbook", "Anthropic", "I have ten minutes to sketch. Where should I start?",
+             "Pick one object on the table and draw the space around it. The gaps between a mug handle and its shadow give you a place to start.",
+             "Turn the page and try the same object from a different angle.")
         ]
-        return Library(streams: examples.map { title, provider, prompt, reply, closing in
-            ThoughtStream(title: title, signature: provider, entries: [
+        // SceneStorage can restore a sample pane before an account has been connected.
+        return Library(streams: examples.enumerated().map { index, example in
+            let (title, provider, prompt, reply, closing) = example
+            let id = UUID(uuid: (0x87, 0xd5, 0x19, 0xeb, 0x58, 0x61, 0x48, 0x57,
+                                 0xb8, 0x1a, 0x76, 0x16, 0x62, 0xb8, 0x78, UInt8(index)))
+            return ThoughtStream(id: id, title: title, signature: provider, entries: [
                 Entry(role: .user, text: prompt),
                 Entry(role: .assistant, text: reply + "\n\n" + closing)
             ])
@@ -57,6 +79,7 @@ struct Library: Codable {
 final class Workspace: ObservableObject {
     @Published private(set) var library = Library()
     @Published private(set) var liveText: [UUID: String] = [:]
+    @Published private(set) var webActivity: [UUID: String] = [:]
     @Published var notice: String?
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private let file: URL
@@ -70,7 +93,14 @@ final class Workspace: ObservableObject {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-preview-fixture") {
             library = .preview
-            canSave = false
+            if ProcessInfo.processInfo.arguments.contains("-model-log-fixture") {
+                library.streams[0].entries[0].modelLog = ["Request to OpenAI · fixture", "Searching the web…", "Reply completed"]
+                    .map { ModelLogEvent(message: $0) }
+            }
+            if ProcessInfo.processInfo.arguments.contains("-overview-fixture") {
+                library.streams.append(ThoughtStream(title: "Fifth chat", signature: "Sample",
+                    entries: (1...24).map { Entry(role: .assistant, text: "Fifth chat reply \($0)") }))
+            }
             return
         }
         #endif
@@ -90,6 +120,9 @@ final class Workspace: ObservableObject {
     }
 
     private func persist() throws {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-preview-fixture") { return }
+        #endif
         guard canSave else { throw Problem("Workspace storage is unavailable.") }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(library).write(to: file, options: [.atomic, .completeFileProtection])
@@ -102,12 +135,22 @@ final class Workspace: ObservableObject {
         catch { library = before; throw error }
     }
 
-    func connect(name: String, provider: Provider, model: String, key: String) throws -> UUID {
+    func connect(name: String, provider: Provider, model: String, key: String, attachTo id: UUID? = nil) throws -> UUID {
         let account = Account(name: name, provider: provider, model: model)
-        let stream = ThoughtStream(title: "New stream", accountID: account.id, signature: name)
+        var stream = id.flatMap { id in library.streams.first { $0.id == id && $0.needsAccount } }
+            ?? ThoughtStream(title: "New chat", signature: name)
+        stream.accountID = account.id
+        stream.signature = name
         try Credentials.save(key, for: account.id)
         do {
-            try update { $0.accounts.append(account); $0.streams.append(stream) }
+            try update { library in
+                library.accounts.append(account)
+                if let index = library.streams.firstIndex(where: { $0.id == stream.id }) {
+                    library.streams[index] = stream
+                } else {
+                    library.streams.append(stream)
+                }
+            }
         } catch {
             try? Credentials.remove(account.id)
             throw error
@@ -123,16 +166,45 @@ final class Workspace: ObservableObject {
         try update { $0.accounts.removeAll { $0.id == account.id } }
     }
 
-    func newStream(for account: Account) throws -> UUID {
-        let stream = ThoughtStream(title: "New stream", accountID: account.id, signature: account.name)
-        try update { $0.streams.append(stream) }
+    func newStream(for account: Account?, after id: UUID? = nil) throws -> UUID {
+        let titles = Set(library.streams.map(\.title))
+        var title = "New chat"
+        var number = 1
+        while titles.contains(title) {
+            number += 1
+            title = "New chat \(number)"
+        }
+        let stream = ThoughtStream(title: title, accountID: account?.id, signature: account?.name ?? "")
+        try update { library in
+            let position = id.flatMap { id in library.streams.firstIndex { $0.id == id } }.map { $0 + 1 }
+            library.streams.insert(stream, at: position ?? library.streams.endIndex)
+        }
         return stream.id
+    }
+
+    func setClosed(_ closed: Bool, id: UUID) throws {
+        guard let index = library.streams.firstIndex(where: { $0.id == id }) else { return }
+        try update { $0.streams[index].isClosed = closed }
+    }
+
+    func setWebResearch(_ enabled: Bool, id: UUID) {
+        guard let index = library.streams.firstIndex(where: { $0.id == id }) else { return }
+        do { try update { $0.streams[index].webResearch = enabled } }
+        catch { notice = error.localizedDescription }
     }
 
     func setDraft(_ value: String, id: UUID) {
         guard let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
         library.streams[i].draft = value
         do { try persist() } catch { notice = error.localizedDescription }
+    }
+
+    private func log(_ message: String, in id: UUID) {
+        guard let stream = library.streams.firstIndex(where: { $0.id == id }),
+              let turn = library.streams[stream].entries.indices.last,
+              library.streams[stream].entries[turn].role == .user else { return }
+        if library.streams[stream].entries[turn].modelLog == nil { library.streams[stream].entries[turn].modelLog = [] }
+        library.streams[stream].entries[turn].modelLog?.append(ModelLogEvent(message: message))
     }
 
     func send(_ id: UUID) {
@@ -152,19 +224,33 @@ final class Workspace: ObservableObject {
                 library.streams[i].error = nil
             }
             let history = library.streams[i].entries
+            let browsing = library.streams[i].usesWebResearch
+            log("Request to " + account.provider.rawValue + " · " + account.model, in: id)
             liveText[id] = ""
             tasks[id] = Task {
-                defer { tasks[id] = nil; liveText[id] = nil }
+                defer { tasks[id] = nil; liveText[id] = nil; webActivity[id] = nil }
                 do {
-                    try await account.provider.stream(key: key, model: account.model, history: history, session: session) { delta in
+                    let result = try await account.provider.stream(key: key, model: account.model, history: history,
+                                                                  browsing: browsing, session: session,
+                                                                  onActivity: { activity in
+                        if self.webActivity[id] != activity { self.log(activity, in: id) }
+                        self.webActivity[id] = activity
+                    }, onLog: { self.log($0, in: id) }) { delta in
+                        if self.webActivity[id] != nil { self.webActivity[id] = nil }
                         self.liveText[id, default: ""] += delta
                     }
+                    guard let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
                     let answer = liveText[id] ?? ""
+                    log("Reply completed", in: id)
                     try update {
-                        $0.streams[i].entries.append(Entry(role: .assistant, text: answer))
+                        $0.streams[i].entries.append(Entry(role: .assistant, text: answer,
+                                                         citations: result.citations.isEmpty ? nil : result.citations,
+                                                         claudeContent: result.claudeContent))
                         $0.streams[i].pending = false
                     }
                 } catch {
+                    guard let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
+                    log(error.localizedDescription, in: id)
                     library.streams[i].error = error.localizedDescription
                     do { try persist() } catch { notice = error.localizedDescription }
                 }

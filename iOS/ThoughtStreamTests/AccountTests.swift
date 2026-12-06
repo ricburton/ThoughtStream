@@ -62,6 +62,8 @@ final class AccountTests: XCTestCase {
         workspace.setDraft("Second question", id: b)
         workspace.send(a)
         workspace.send(b)
+        let inserted = try workspace.newStream(for: workspace.library.accounts[0], after: a)
+        try workspace.setClosed(true, id: b)
         let deadline = Date().addingTimeInterval(8)
         while !workspace.liveText.isEmpty && Date() < deadline {
             try await Task.sleep(for: .milliseconds(25))
@@ -72,6 +74,8 @@ final class AccountTests: XCTestCase {
         let right = try XCTUnwrap(restored.library.streams.first { $0.id == b })
         XCTAssertEqual(left.entries.map(\.text), ["First question", "OpenAI reply"])
         XCTAssertEqual(right.entries.map(\.text), ["Second question", "Anthropic reply"])
+        XCTAssertEqual(right.isClosed, true)
+        XCTAssertTrue(try XCTUnwrap(restored.library.streams.first { $0.id == inserted }).entries.isEmpty)
         XCTAssertEqual(left.draft, "Next question")
         XCTAssertTrue(right.draft.isEmpty)
         XCTAssertEqual(restored.library.accounts.count, 2)
@@ -81,6 +85,28 @@ final class AccountTests: XCTestCase {
         XCTAssertEqual(restored.library.accounts.count, 1)
         XCTAssertThrowsError(try Credentials.read(try XCTUnwrap(left.accountID)))
         XCTAssertEqual(restored.library.streams.first { $0.id == a }?.entries.count, 2)
+    }
+
+    func testClosedChatsRestoreDraftAndOrderAcrossLaunches() throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "library.json")
+        let workspace = Workspace(file: file)
+        let first = try XCTUnwrap(workspace.library.streams.first?.id)
+        let draft = try workspace.newStream(for: nil, after: first)
+        workspace.setDraft("Keep this draft", id: draft)
+        try workspace.setClosed(true, id: draft)
+        let restored = Workspace(file: file)
+        XCTAssertEqual(restored.library.streams[1].id, draft)
+        XCTAssertEqual(restored.library.streams[1].isClosed, true)
+        try restored.setClosed(false, id: draft)
+        let bound = try restored.connect(name: "Studio", provider: .anthropic, model: "fixture", key: "fixture", attachTo: draft)
+        defer { for account in restored.library.accounts { try? Credentials.remove(account.id) } }
+        XCTAssertEqual(bound, draft)
+        let reopened = Workspace(file: file).library.streams[1]
+        XCTAssertEqual(reopened.draft, "Keep this draft")
+        XCTAssertNotNil(reopened.accountID)
+        XCTAssertEqual(reopened.isClosed, false)
     }
 
     func testSeparateProviderKeysAndStreamFormats() async throws {
@@ -115,5 +141,124 @@ final class AccountTests: XCTestCase {
                 XCTAssertTrue(error.localizedDescription.contains("denied access to list models (403)"))
             }
         }
+    }
+}
+
+private final class ResearchTransport: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        do {
+            var data = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 1024)
+                while true {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count < 0 { throw Problem("Could not read fixture request") }
+                    if count == 0 { break }
+                    data.append(contentsOf: buffer.prefix(count))
+                }
+            }
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let tools = try XCTUnwrap(body["tools"] as? [[String: Any]])
+            let events: [String]
+            if request.url?.host == "api.openai.com" {
+                XCTAssertEqual(tools.first?["type"] as? String, "web_search")
+                XCTAssertEqual(tools.first?["external_web_access"] as? Bool, true)
+                XCTAssertNotNil(body["instructions"])
+                events = [
+                    #"{"type":"response.web_search_call.searching"}"#,
+                    #"{"type":"response.output_text.delta","delta":"🌍 Source"}"#,
+                    #"{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"🌍 Source","annotations":[{"type":"url_citation","start_index":2,"end_index":8,"url":"https://example.org/page","title":"Source"}]}]}]}}"#
+                ]
+            } else {
+                XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["web_search", "web_fetch"])
+                XCTAssertEqual((tools.last?["citations"] as? [String: Bool])?["enabled"], true)
+                let turns = try XCTUnwrap(body["messages"] as? [[String: Any]])
+                if turns.last?["role"] as? String == "user" {
+                    events = [
+                        #"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"tool","name":"web_fetch","input":{}}}"#,
+                        #"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"url\":\"https://example.org/page\"}"}}"#,
+                        #"{"type":"content_block_stop","index":0}"#,
+                        #"{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#,
+                        #"{"type":"message_stop"}"#
+                    ]
+                } else {
+                    let replay = try XCTUnwrap(turns.last?["content"] as? [[String: Any]])
+                    XCTAssertEqual((replay.first?["input"] as? [String: String])?["url"], "https://example.org/page")
+                    events = [
+                        #"{"type":"content_block_start","index":0,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"tool","content":{"type":"web_fetch_result","url":"https://example.org/page","content":{"type":"document","title":"Source"}}}}"#,
+                        #"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+                        #"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"A fact."}}"#,
+                        #"{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"char_location","document_index":0}}}"#,
+                        #"{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://example.net/other","encrypted_index":"opaque","title":"Other"}}}"#,
+                        #"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                        #"{"type":"message_stop"}"#
+                    ]
+                }
+            }
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"])!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(events.map { "data: " + $0 + "\n\n" }.joined().utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+}
+
+extension AccountTests {
+    func testWebResearchThroughChatPersistsCitationsAndFollowUpContext() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "library.json")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ResearchTransport.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let workspace = Workspace(file: file, session: session)
+        defer { for account in workspace.library.accounts { try? Credentials.remove(account.id) } }
+        for provider in Provider.allCases {
+            let id = try workspace.connect(name: provider.rawValue, provider: provider, model: "fixture", key: "fixture")
+            workspace.setDraft("Read https://example.org/page", id: id)
+            workspace.send(id)
+            let deadline = Date().addingTimeInterval(8)
+            while workspace.liveText[id] != nil && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            let chat = try XCTUnwrap(Workspace(file: file).library.streams.first { $0.id == id })
+            XCTAssertNil(chat.error)
+            XCTAssertFalse(chat.pending)
+            let answer = try XCTUnwrap(chat.entries.last)
+            let messages = try XCTUnwrap(chat.entries.first?.modelLog).map(\.message)
+            XCTAssertTrue(messages.contains("Request to " + provider.rawValue + " · fixture"))
+            XCTAssertTrue(messages.contains("Reply started"))
+            XCTAssertEqual(messages.last, "Reply completed")
+            XCTAssertTrue(messages.contains(provider == .openAI ? "Searching the web…" : "Fetch · https://example.org/page"))
+            if provider == .anthropic { XCTAssertTrue(messages.contains("Resuming paused research")) }
+            let cites = try XCTUnwrap(answer.citations)
+            let linked = WebCitation.attributedText(answer.text, citations: cites)
+            XCTAssertEqual(linked.runs.compactMap { $0.link?.absoluteString }.first, "https://example.org/page")
+            if provider == .openAI {
+                XCTAssertEqual(String(linked.characters), "🌍 Source")
+                let run = try XCTUnwrap(linked.runs.first { $0.link != nil })
+                XCTAssertEqual(String(linked[run.range].characters), "Source")
+            } else {
+                XCTAssertEqual(String(linked.characters), "A fact. [Source] [Other]")
+                let followUp = try provider.chatBody(model: "fixture", history: chat.entries, browsing: true)
+                let messages = try XCTUnwrap(followUp["messages"] as? [[String: Any]])
+                let content = try XCTUnwrap(messages.last?["content"] as? [[String: Any]])
+                XCTAssertEqual(content.count, 3)
+                XCTAssertEqual((content.last?["citations"] as? [[String: Any]])?.last?["encrypted_index"] as? String, "opaque")
+            }
+            workspace.setWebResearch(false, id: id)
+            let saved = try XCTUnwrap(Workspace(file: file).library.streams.first { $0.id == id })
+            XCTAssertFalse(saved.usesWebResearch)
+            let off = try provider.chatBody(model: "fixture", history: chat.entries, browsing: saved.usesWebResearch)
+            XCTAssertNil(off["tools"])
+            XCTAssertNil(off["system"])
+            XCTAssertNil(off["instructions"])
+        }
+        XCTAssertTrue(try XCTUnwrap(workspace.library.streams.first).usesWebResearch)
     }
 }

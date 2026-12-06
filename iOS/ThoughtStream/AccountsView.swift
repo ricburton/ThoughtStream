@@ -3,6 +3,7 @@ import SwiftUI
 struct AccountsView: View {
     @EnvironmentObject var workspace: Workspace
     @Environment(\.dismiss) var dismiss
+    var attachTo: UUID? = nil
     var open: (UUID) -> Void
     @State private var provider = Provider.openAI
     @State private var name = ""
@@ -57,7 +58,7 @@ struct AccountsView: View {
                     } else {
                         Button("Connect and open stream") {
                             do {
-                                let id = try workspace.connect(name: cleanName, provider: provider, model: model, key: cleanKey)
+                                let id = try workspace.connect(name: cleanName, provider: provider, model: model, key: cleanKey, attachTo: attachTo)
                                 key = ""
                                 open(id)
                             } catch { self.error = error.localizedDescription }
