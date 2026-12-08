@@ -16,28 +16,6 @@ struct WebCitation: Codable, Equatable {
         self.end = end
     }
 
-    static func attributedText(_ text: String, citations: [Self]) -> AttributedString {
-        let scalars = text.unicodeScalars
-        var position = 0
-        var result = AttributedString()
-        func slice(_ start: Int, _ end: Int) -> String {
-            let lower = scalars.index(scalars.startIndex, offsetBy: start)
-            let upper = scalars.index(lower, offsetBy: end - start)
-            return String(scalars[lower..<upper])
-        }
-        for citation in citations.sorted(by: { $0.start < $1.start }) {
-            let start = min(max(position, citation.start), scalars.count)
-            let end = min(max(start, citation.end), scalars.count)
-            result += AttributedString(slice(position, start))
-            let label = slice(start, end)
-            var link = AttributedString(label.isEmpty ? " [\(citation.title)]" : label)
-            link.link = citation.url
-            result += link
-            position = end
-        }
-        result += AttributedString(slice(position, scalars.count))
-        return result
-    }
 }
 
 struct ResearchResult {

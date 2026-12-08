@@ -238,7 +238,7 @@ extension AccountTests {
             XCTAssertTrue(messages.contains(provider == .openAI ? "Searching the web…" : "Fetch · https://example.org/page"))
             if provider == .anthropic { XCTAssertTrue(messages.contains("Resuming paused research")) }
             let cites = try XCTUnwrap(answer.citations)
-            let linked = WebCitation.attributedText(answer.text, citations: cites)
+            let linked = try XCTUnwrap(MarkdownReply(answer.text, citations: cites).blocks.first?.cells.first)
             XCTAssertEqual(linked.runs.compactMap { $0.link?.absoluteString }.first, "https://example.org/page")
             if provider == .openAI {
                 XCTAssertEqual(String(linked.characters), "🌍 Source")

@@ -71,6 +71,25 @@ final class StreamNavigationTests: XCTestCase {
         XCTAssertEqual(message.value as? String, edited)
     }
 
+    func testChatGPTSetupFromAgentAccounts() {
+        app.buttons["Agent accounts"].tap()
+        let setup = app.buttons["Connect to ChatGPT"]
+        XCTAssertTrue(setup.waitForExistence(timeout: 5))
+        setup.tap()
+        XCTAssertTrue(app.navigationBars["ChatGPT tools"].waitForExistence(timeout: 5))
+
+        for (label, url) in [
+            ("Set up Gmail", "https://chatgpt.com/plugins/gmail"),
+            ("Browse plugins", "https://chatgpt.com/plugins"),
+            ("Open ChatGPT", "https://chatgpt.com/#native")
+        ] {
+            let link = app.descendants(matching: .any)[url].firstMatch
+            XCTAssertTrue(link.exists, label)
+            XCTAssertEqual(link.label, label)
+            XCTAssertTrue(link.isHittable, label)
+        }
+    }
+
     func testCreateCloseReopenAndSplit() {
         for name in ["New chat", "New chat 2", "New chat 3"] {
             app.buttons["New chat"].tap()

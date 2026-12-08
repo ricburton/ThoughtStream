@@ -99,6 +99,12 @@ final class Workspace: ObservableObject {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-preview-fixture") {
             library = .preview
+            if ProcessInfo.processInfo.arguments.contains("-markdown-fixture") {
+                library.streams[0].entries = [
+                    Entry(role: .user, text: "Show me a link"),
+                    Entry(role: .assistant, text: "## Reading notes\n\nA **short** reading list.\n\n[Open example](https://example.org/)")
+                ]
+            }
             if ProcessInfo.processInfo.arguments.contains("-model-log-fixture") {
                 library.streams[0].entries[0].modelLog = ["Request to OpenAI · fixture", "Searching the web…", "Reply completed"]
                     .map { ModelLogEvent(message: $0) }

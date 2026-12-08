@@ -17,6 +17,13 @@ struct AccountsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    NavigationLink {
+                        ChatGPTToolsSetup()
+                    } label: {
+                        Label("Connect to ChatGPT", systemImage: "bubble.left.and.bubble.right")
+                    }
+                }
                 if !workspace.library.accounts.isEmpty {
                     Section("Connected accounts") {
                         ForEach(workspace.library.accounts) { account in
@@ -103,5 +110,31 @@ struct AccountsView: View {
             do { models = try await provider.models(key: cleanKey) }
             catch { self.error = error.localizedDescription }
         }
+    }
+}
+
+private struct ChatGPTToolsSetup: View {
+    var body: some View {
+        Form {
+            Section {
+                externalLink("Set up Gmail", systemImage: "envelope", url: URL(string: "https://chatgpt.com/plugins/gmail")!)
+                externalLink("Browse plugins", systemImage: "square.grid.2x2", url: URL(string: "https://chatgpt.com/plugins")!)
+            } footer: {
+                Text("Choose a plugin in ChatGPT and connect the account you want to use.")
+            }
+            Section {
+                externalLink("Open ChatGPT", systemImage: "bubble.left.and.bubble.right", url: URL(string: "https://chatgpt.com/#native")!)
+            } footer: {
+                Text("Use your connected tools in a ChatGPT conversation. Mention @Gmail to search your inbox.")
+            }
+        }
+        .navigationTitle("ChatGPT tools")
+    }
+
+    private func externalLink(_ title: String, systemImage: String, url: URL) -> some View {
+        Link(destination: url) {
+            Label(title, systemImage: systemImage)
+        }
+        .accessibilityIdentifier(url.absoluteString)
     }
 }

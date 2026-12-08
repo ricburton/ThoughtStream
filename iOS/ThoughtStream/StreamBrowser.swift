@@ -840,9 +840,12 @@ private struct StreamPane: View {
         VStack(alignment: .leading, spacing: 8) {
             Label(role == .user ? "You" : stream.signature, systemImage: role == .user ? "person.fill" : "line.3.horizontal.decrease")
                 .font(.caption.weight(.semibold)).foregroundStyle(role == .user ? Color.secondary : accent)
-            (citations.isEmpty ? Text(text) : Text(WebCitation.attributedText(text, citations: citations)))
-                .font(compact ? .subheadline : .body)
-                .lineSpacing(3).textSelection(.enabled)
+            if role == .assistant {
+                MarkdownReplyView(source: text, citations: citations, compact: compact).equatable()
+            } else {
+                Text(verbatim: text).font(compact ? .subheadline : .body)
+                    .lineSpacing(3).textSelection(.enabled)
+            }
         }
         .padding(role == .user ? 12 : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
