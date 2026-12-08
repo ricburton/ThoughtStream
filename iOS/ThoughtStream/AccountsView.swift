@@ -70,7 +70,10 @@ struct AccountsView: View {
                 if let error { Section { Text(error).font(.footnote).foregroundStyle(.red) } }
             }
             .navigationTitle("Agent accounts")
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                KeyboardDismissToolbar()
+            }
             .onChange(of: provider) { _, _ in clearVerification() }
             .onChange(of: key) { _, _ in clearVerification() }
             .confirmationDialog("Disconnect \(removal?.name ?? "account")?", isPresented: Binding(

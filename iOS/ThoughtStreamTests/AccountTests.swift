@@ -1,4 +1,5 @@
 import XCTest
+import os
 @testable import ThoughtStream
 
 private final class FixtureTransport: URLProtocol {
@@ -260,5 +261,95 @@ extension AccountTests {
             XCTAssertNil(off["instructions"])
         }
         XCTAssertTrue(try XCTUnwrap(workspace.library.streams.first).usesWebResearch)
+    }
+}
+
+
+@MainActor
+private final class TestReplyExecution: ReplyBackgroundExecution {
+    let expire: @MainActor () -> Void
+    var stages: [ReplyStage] = []
+    var completions: [Bool] = []
+
+    init(expire: @escaping @MainActor () -> Void) { self.expire = expire }
+    func update(stage: ReplyStage) { stages.append(stage) }
+    func finish(success: Bool) { completions.append(success) }
+}
+
+private final class InterruptedReplyTransport: URLProtocol {
+    static let finishReply = OSAllocatedUnfairLock(initialState: false)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let finish = Self.finishReply.withLock { $0 }
+        let answer = finish ? "Complete reply" : "First words"
+        let events = [
+            #"{"type":"response.web_search_call.searching"}"#,
+            #"{"type":"response.output_text.delta","delta":"\#(answer)"}"#
+        ]
+        let body = events.map { "data: " + $0 + "\n\n" }.joined()
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type": "text/event-stream"])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        if finish {
+            client?.urlProtocol(self, didLoad: Data("data: {\"type\":\"response.completed\"}\n\n".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+}
+
+extension AccountTests {
+    func testBackgroundExpirationPreservesPartialReplyAndRetryReplacesIt() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "library.json")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InterruptedReplyTransport.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        InterruptedReplyTransport.finishReply.withLock { $0 = false }
+        var executions: [TestReplyExecution] = []
+        let workspace = Workspace(file: file, session: session) { expire in
+            let execution = TestReplyExecution(expire: expire)
+            executions.append(execution)
+            return execution
+        }
+        let id = try workspace.connect(name: "Work", provider: .openAI, model: "fixture", key: "fixture")
+        defer { for account in workspace.library.accounts { try? Credentials.remove(account.id) } }
+        workspace.setDraft("One question", id: id)
+        workspace.send(id)
+        workspace.send(id)
+        let deadline = Date().addingTimeInterval(8)
+        while workspace.liveText[id] != "First words" && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(workspace.liveText[id], "First words")
+        XCTAssertEqual(executions.count, 1)
+        let first = try XCTUnwrap(executions.first)
+        XCTAssertEqual(first.stages, [.connected, .researching, .writing])
+        first.expire()
+        XCTAssertNil(workspace.liveText[id])
+        let interrupted = try XCTUnwrap(Workspace(file: file).library.streams.first { $0.id == id })
+        XCTAssertTrue(interrupted.pending)
+        XCTAssertTrue(interrupted.error?.contains("Background work ended") == true)
+        XCTAssertEqual(interrupted.interruptedReply, "First words")
+        XCTAssertEqual(interrupted.entries.map(\.text), ["One question"])
+
+        InterruptedReplyTransport.finishReply.withLock { $0 = true }
+        workspace.send(id)
+        first.expire()  // A late callback for the expired attempt must leave its retry alone.
+        let retryDeadline = Date().addingTimeInterval(8)
+        while (workspace.liveText[id] != nil || first.completions.isEmpty) && Date() < retryDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(executions.count, 2)
+        XCTAssertEqual(first.completions, [false])
+        XCTAssertEqual(executions.last?.completions, [true])
+        let finished = try XCTUnwrap(Workspace(file: file).library.streams.first { $0.id == id })
+        XCTAssertEqual(finished.entries.map(\.text), ["One question", "Complete reply"])
+        XCTAssertNil(finished.error)
+        XCTAssertNil(finished.interruptedReply)
+        XCTAssertFalse(finished.pending)
     }
 }

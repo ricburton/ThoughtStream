@@ -44,6 +44,33 @@ final class StreamNavigationTests: XCTestCase {
         add(image)
     }
 
+    private func hideKeyboard() {
+        let button = app.buttons["Hide keyboard"]
+        XCTAssertTrue(button.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons.matching(identifier: "Hide keyboard").count, 1)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        button.tap()
+        let hidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                               object: app.keyboards.firstMatch)
+        XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 5), .completed)
+    }
+
+    func testHideKeyboardPreservesChatDraft() {
+        app.buttons["New chat"].tap()
+        let message = app.textFields.firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 5))
+        message.tap()
+        message.typeText("Unsent draft")
+        hideKeyboard()
+        XCTAssertEqual(message.value as? String, "Unsent draft")
+        message.tap()
+        message.typeText(" continued")
+        let edited = message.value as? String
+        XCTAssertTrue(edited?.contains("continued") == true)
+        hideKeyboard()
+        XCTAssertEqual(message.value as? String, edited)
+    }
+
     func testCreateCloseReopenAndSplit() {
         for name in ["New chat", "New chat 2", "New chat 3"] {
             app.buttons["New chat"].tap()
@@ -200,6 +227,8 @@ final class StreamNavigationTests: XCTestCase {
         assertVisible(search)
         search.tap()
         search.typeText("reply 21")
+        hideKeyboard()
+        XCTAssertEqual(search.value as? String, "reply 21")
         let result = app.buttons["navigator-Fifth chat"]
         assertVisible(result)
         XCTAssertTrue((result.value as? String)?.contains("reply 21") == true)
@@ -235,6 +264,7 @@ final class StreamNavigationTests: XCTestCase {
         XCTAssertFalse(app.buttons["Check API key"].isEnabled)
         app.secureTextFields["API key"].tap()
         app.secureTextFields["API key"].typeText("test-key")
+        hideKeyboard()
         XCTAssertTrue(app.buttons["Check API key"].isEnabled)
     }
 }

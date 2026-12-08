@@ -34,6 +34,7 @@ struct ThoughtStream: Codable, Identifiable {
     var entries: [Entry] = []
     var draft = ""
     var pending = false
+    var interruptedReply: String?
     var error: String?
     var isClosed: Bool?
     var webResearch: Bool?
@@ -81,13 +82,18 @@ final class Workspace: ObservableObject {
     @Published private(set) var liveText: [UUID: String] = [:]
     @Published private(set) var webActivity: [UUID: String] = [:]
     @Published var notice: String?
-    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var tasks: [UUID: (attempt: UUID, task: Task<Void, Never>, connection: URLSessionDataTask?)] = [:]
+    private let beginBackgroundExecution: @MainActor (@escaping @MainActor () -> Void) -> any ReplyBackgroundExecution
     private let file: URL
     private var canSave = true
     private let session: URLSession
 
     init(file: URL = URL.applicationSupportDirectory.appending(path: "ThoughtStream-v1.json"),
-         session: URLSession = .shared) {
+         session: URLSession = .shared,
+         beginBackgroundExecution: @escaping @MainActor (@escaping @MainActor () -> Void) -> any ReplyBackgroundExecution = {
+             SystemReplyBackgroundExecution(onExpiration: $0)
+         }) {
+        self.beginBackgroundExecution = beginBackgroundExecution
         self.file = file
         self.session = session
         #if DEBUG
@@ -110,7 +116,7 @@ final class Workspace: ObservableObject {
         }
         do {
             library = try JSONDecoder().decode(Library.self, from: Data(contentsOf: file))
-            for index in library.streams.indices where library.streams[index].pending {
+            for index in library.streams.indices where library.streams[index].pending && library.streams[index].error == nil {
                 library.streams[index].error = "The previous reply was interrupted. Retry to continue."
             }
         } catch {
@@ -125,7 +131,9 @@ final class Workspace: ObservableObject {
         #endif
         guard canSave else { throw Problem("Workspace storage is unavailable.") }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(library).write(to: file, options: [.atomic, .completeFileProtection])
+        // A reply can finish while locked. Atomic replacement creates a protected file
+        // from the in-memory library. The closed file still requires an unlock to read.
+        try JSONEncoder().encode(library).write(to: file, options: [.atomic, .completeFileProtectionUnlessOpen])
     }
 
     private func update(_ change: (inout Library) -> Void) throws {
@@ -227,19 +235,45 @@ final class Workspace: ObservableObject {
             let browsing = library.streams[i].usesWebResearch
             log("Request to " + account.provider.rawValue + " · " + account.model, in: id)
             liveText[id] = ""
-            tasks[id] = Task {
-                defer { tasks[id] = nil; liveText[id] = nil; webActivity[id] = nil }
+            let attempt = UUID()
+            let task = Task { [self] in
+                let execution = beginBackgroundExecution { [weak self] in
+                    self?.expireReply(id, attempt: attempt)
+                }
+                var saved = false
+                defer {
+                    execution.finish(success: saved)
+                    if tasks[id]?.attempt == attempt { clearActiveReply(id) }
+                }
                 do {
-                    let result = try await account.provider.stream(key: key, model: account.model, history: history,
-                                                                  browsing: browsing, session: session,
-                                                                  onActivity: { activity in
-                        if self.webActivity[id] != activity { self.log(activity, in: id) }
-                        self.webActivity[id] = activity
-                    }, onLog: { self.log($0, in: id) }) { delta in
+                    try Task.checkCancellation()
+                    let result = try await account.provider.stream(
+                        key: key, model: account.model, history: history, browsing: browsing, session: session,
+                        onConnected: { connection in
+                            guard self.tasks[id]?.attempt == attempt else {
+                                connection.cancel()
+                                return
+                            }
+                            self.tasks[id]?.connection = connection
+                            execution.update(stage: .connected)
+                        },
+                        onActivity: { activity in
+                            guard self.tasks[id]?.attempt == attempt else { return }
+                            execution.update(stage: .researching)
+                            if self.webActivity[id] != activity { self.log(activity, in: id) }
+                            self.webActivity[id] = activity
+                        },
+                        onLog: { message in
+                            if self.tasks[id]?.attempt == attempt { self.log(message, in: id) }
+                        }
+                    ) { delta in
+                        guard self.tasks[id]?.attempt == attempt else { return }
+                        execution.update(stage: .writing)
                         if self.webActivity[id] != nil { self.webActivity[id] = nil }
                         self.liveText[id, default: ""] += delta
                     }
-                    guard let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
+                    guard tasks[id]?.attempt == attempt,
+                          let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
                     let answer = liveText[id] ?? ""
                     log("Reply completed", in: id)
                     try update {
@@ -247,14 +281,36 @@ final class Workspace: ObservableObject {
                                                          citations: result.citations.isEmpty ? nil : result.citations,
                                                          claudeContent: result.claudeContent))
                         $0.streams[i].pending = false
+                        $0.streams[i].interruptedReply = nil
                     }
+                    saved = true
                 } catch {
-                    guard let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
-                    log(error.localizedDescription, in: id)
-                    library.streams[i].error = error.localizedDescription
-                    do { try persist() } catch { notice = error.localizedDescription }
+                    if tasks[id]?.attempt == attempt { recordInterruption(error.localizedDescription, id: id) }
                 }
             }
+            tasks[id] = (attempt, task, nil)
         } catch { notice = error.localizedDescription }
+    }
+
+    private func expireReply(_ id: UUID, attempt: UUID) {
+        guard let active = tasks[id], active.attempt == attempt else { return }
+        active.task.cancel()
+        active.connection?.cancel()
+        recordInterruption("Background work ended before the reply finished. Retry to request it again.", id: id)
+        clearActiveReply(id)
+    }
+
+    private func recordInterruption(_ message: String, id: UUID) {
+        guard let i = library.streams.firstIndex(where: { $0.id == id }) else { return }
+        log(message, in: id)
+        if let partial = liveText[id], !partial.isEmpty { library.streams[i].interruptedReply = partial }
+        library.streams[i].error = message
+        do { try persist() } catch { notice = error.localizedDescription }
+    }
+
+    private func clearActiveReply(_ id: UUID) {
+        tasks[id] = nil
+        liveText[id] = nil
+        webActivity[id] = nil
     }
 }

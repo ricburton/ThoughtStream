@@ -2,6 +2,20 @@ import SwiftUI
 
 private let accent = Color(red: 0.39, green: 0.35, blue: 0.81)
 
+struct KeyboardDismissToolbar: ToolbarContent {
+    var body: some ToolbarContent {
+        ToolbarItemGroup(placement: .keyboard) {
+            Spacer()
+            Button {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                to: nil, from: nil, for: nil)
+            } label: {
+                Label("Hide keyboard", systemImage: "keyboard.chevron.compact.down")
+            }
+        }
+    }
+}
+
 private enum ChatZoom: String {
     case one, two, three, four, below, all
 
@@ -103,19 +117,23 @@ struct StreamBrowser: View {
                             .transition(.move(edge: .leading))
                         Divider()
                     }
-                    Group {
-                        if streams.isEmpty {
-                            VStack {
-                                ContentUnavailableView("No chats", systemImage: "text.bubble")
-                                Button("Connect an account") { showAccounts() }
+                    NavigationStack {
+                        Group {
+                            if streams.isEmpty {
+                                VStack {
+                                    ContentUnavailableView("No chats", systemImage: "text.bubble")
+                                    Button("Connect an account") { showAccounts() }
+                                }
+                            } else if zoom == .all {
+                                overviewGrid(threeAvailable: threeAvailable, fourAvailable: fourAvailable)
+                            } else if zoom == .four || zoom == .below {
+                                paneGrid(columns: zoom == .four ? 2 : 1, threeAvailable: threeAvailable, fourAvailable: fourAvailable)
+                            } else {
+                                strip(threeAvailable: threeAvailable, fourAvailable: fourAvailable)
                             }
-                        } else if zoom == .all {
-                            overviewGrid(threeAvailable: threeAvailable, fourAvailable: fourAvailable)
-                        } else if zoom == .four || zoom == .below {
-                            paneGrid(columns: zoom == .four ? 2 : 1, threeAvailable: threeAvailable, fourAvailable: fourAvailable)
-                        } else {
-                            strip(threeAvailable: threeAvailable, fourAvailable: fourAvailable)
                         }
+                        .toolbar(.hidden, for: .navigationBar)
+                        .toolbar { KeyboardDismissToolbar() }
                     }
                     .frame(width: max(1, window.size.width - (navigatorOpen && wide ? trayWidth + 1 : 0)))
                     .contentShape(Rectangle())
@@ -629,7 +647,10 @@ private struct CommandList: View {
             }
             .safeAreaInset(edge: .top, spacing: 0) { FindField(prompt: "Find a command", text: $search) }
             .navigationTitle("Commands")
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                KeyboardDismissToolbar()
+            }
         }
     }
 }
@@ -701,7 +722,10 @@ private struct ChatNavigator: View {
             .safeAreaInset(edge: .top, spacing: 0) { FindField(prompt: "Find a chat", text: $query) }
             .listStyle(.plain)
             .navigationTitle("All Chats").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", action: close) } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done", action: close) }
+                KeyboardDismissToolbar()
+            }
         }
     }
 }
@@ -714,7 +738,7 @@ private struct StreamPane: View {
     @AppStorage("chatActivityLogs") private var showLogs = false
     let connect: () -> Void
     private var account: Account? { workspace.library.accounts.first { $0.id == stream.accountID } }
-    private var reply: String? { workspace.liveText[stream.id] }
+    private var reply: String? { workspace.liveText[stream.id] ?? stream.interruptedReply }
 
     var body: some View {
         VStack(spacing: 0) {

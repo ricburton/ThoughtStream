@@ -82,6 +82,7 @@ enum Provider: String, Codable, CaseIterable {
 
     @discardableResult
     func stream(key: String, model: String, history: [Entry], browsing: Bool = true, session: URLSession = .shared,
+                onConnected: @MainActor (URLSessionDataTask) -> Void = { _ in },
                 onActivity: @MainActor (String) -> Void = { _ in },
                 onLog: @MainActor (String) -> Void = { _ in },
                 onText: @MainActor (String) -> Void) async throws -> ResearchResult {
@@ -100,6 +101,8 @@ enum Provider: String, Codable, CaseIterable {
             try Task.checkCancellation()
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             let (bytes, response) = try await session.bytes(for: request)
+            await onConnected(bytes.task)
+            try Task.checkCancellation()
             if browsing, let http = response as? HTTPURLResponse, http.statusCode == 400 {
                 var data = Data()
                 for try await byte in bytes.prefix(16_384) { data.append(byte) }
