@@ -1,15 +1,22 @@
-# Connect with an API key
+# Connect a provider account or API key
 
-Open **Settings → Accounts** to connect an OpenAI, Anthropic, Gemini, or xAI
-API key. ThoughtStream uses each provider's CLI, so the matching Codex,
-Claude Code, Gemini, or Grok CLI must be installed. Gemini API keys use Gemini
-CLI; existing Google sign-in can use Antigravity.
+Open **Settings → Accounts** and choose a provider. Click its sign-in button to
+use your account, or paste an API key and click **Connect with API Key**.
+ThoughtStream includes Codex. Claude Code and Grok use their installed CLIs.
+For Gemini, install Google's Antigravity CLI (`agy`) or the legacy Gemini CLI
+(`gemini`). Both support Google browser sign-in and Google AI Studio keys.
 
-Keys are kept in memory until ThoughtStream quits. Use **Connect Local Codex**,
-**Connect Local Claude**, or **Use Existing Sign-in** to return to your CLI
-account. Changing accounts waits until that provider's active tasks finish.
-Gemini and Grok keep API-key chats separate from their sign-in chats; switching
-between these starts a new chat and preserves the original conversation.
+Select **Gemini** above the conversation and open the model menu. With
+Antigravity, the menu uses the model names and reasoning levels reported by
+`agy models`, including Gemini 4 Neon on accounts that offer it. With an
+API key, the menu lists models from Google’s API that can answer a chat.
+Use **Refresh Models** to check again or **Add Model…** for a custom ID.
+
+Keys are kept in memory until ThoughtStream quits. Use the provider’s sign-in
+button to return to your CLI account. Finish the provider’s active tasks before
+switching accounts. Switching between a Gemini or Grok sign-in and an API key
+opens a new chat. You can resume the original conversation with its previous
+connection method.
 
 Gemini, Anthropic, and xAI keys are checked through metadata endpoints. OpenAI
 keys are configured in Codex, with access checked when a message is sent.
@@ -27,7 +34,7 @@ key. Removing a server also removes its in-memory key.
 These servers appear under **Local Model**, including remote servers. Remote
 servers receive your messages and do not serve as automatic offline fallback.
 
-Gemini and Grok API mode uses separate CLI settings and history directories.
+Gemini and Grok API-key chats have their own CLI runtime directories.
 If managed or project CLI settings could override the API destination or
 authentication method, ThoughtStream reports the conflict before starting the
 request. Existing CLI settings are preserved.

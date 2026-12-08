@@ -75,7 +75,9 @@ final class AccountSwitchingTests: XCTestCase {
 
     func testExistingGeminiOrGrokSignInClearsOnlyTheSelectedProviderKey() async throws {
         let oldGemini = AccountProvider.gemini.currentKey, oldGrok = AccountProvider.grok.currentKey
+        let originalLogin = AccountProvider.gemini.prefersSignIn
         defer {
+            AccountProvider.gemini.prefersSignIn = originalLogin
             AccountProvider.gemini.currentKey = oldGemini
             AccountProvider.grok.currentKey = oldGrok
         }
@@ -90,13 +92,15 @@ final class AccountSwitchingTests: XCTestCase {
         var changed: [UUID] = []
         let result = try await AccountProvider.gemini.connect(apiKey: nil,
             executable: directory.appendingPathComponent("must-not-launch"), sessions: { [chat] },
-            configureQueue: { changed.append($0.id) }, status: { _ in })
+            configureQueue: { changed.append($0.id) }, status: { _ in },
+            signIn: { provider, _, _ in XCTAssertEqual(provider, .gemini) })
         XCTAssertNil(AccountProvider.gemini.currentKey)
         XCTAssertEqual(AccountProvider.grok.currentKey, "grok-fixture")
         XCTAssertEqual(changed, [chat.id])
         XCTAssertEqual(chat.thread, "agy:existing-thread")
         XCTAssertEqual(chat.history, history)
-        XCTAssertTrue(result.contains("Access is checked"), "Readiness must not claim verified OAuth authentication")
+        XCTAssertEqual(result, "Signed in with Google.")
+        XCTAssertTrue(AccountProvider.gemini.prefersSignIn)
     }
 
     private func assertSwitchRejected(_ chat: Session, directory: URL,

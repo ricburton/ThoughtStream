@@ -12,18 +12,12 @@ enum AccountProvider: CaseIterable {
         case .grok: return .grok
         }
     }
-    var localLabel: String {
-        switch self {
-        case .codex: return "Local Codex"
-        case .claude: return "Local Claude"
-        case .gemini: return "Gemini Sign-in"
-        case .grok: return "Grok Sign-in"
-        }
-    }
     var localActionTitle: String {
         switch self {
-        case .codex, .claude: return "Connect " + localLabel
-        case .gemini, .grok: return "Use Existing Sign-in"
+        case .codex: return "Sign In with ChatGPT"
+        case .claude: return "Sign In with Claude"
+        case .gemini: return "Sign In with Google"
+        case .grok: return "Sign In with Grok"
         }
     }
     var keyLabel: String {
@@ -36,9 +30,10 @@ enum AccountProvider: CaseIterable {
     }
     var connectionHint: String {
         switch self {
-        case .gemini: return "API keys use Gemini CLI. Existing sign-in uses Antigravity when available."
-        case .grok: return "Use your existing Grok CLI sign-in, or connect an xAI API key."
-        case .codex, .claude: return "Use your existing " + title + " CLI sign-in, or connect an API key."
+        case .codex: return "Connect your ChatGPT account or enter an OpenAI API key."
+        case .claude: return "Connect your Claude account or enter an Anthropic API key."
+        case .gemini: return "Connect your Google account or enter a Google AI Studio API key."
+        case .grok: return "Connect your Grok account or enter an xAI API key."
         }
     }
     var dashboard: URL {
@@ -48,6 +43,14 @@ enum AccountProvider: CaseIterable {
         case .gemini: return URL(string: "https://aistudio.google.com/apikey")!
         case .grok: return URL(string: "https://console.x.ai/")!
         }
+    }
+
+    // An interactive login remains the chosen CLI route after relaunch, even
+    // if the user's shell or CLI files supply another authentication method.
+    private var signInPreferenceKey: String { "thoughtstream.accounts.\(agent.rawValue).useSignIn" }
+    var prefersSignIn: Bool {
+        get { UserDefaults.standard.bool(forKey: signInPreferenceKey) }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: signInPreferenceKey) }
     }
 
     @MainActor var currentKey: String? {
@@ -70,11 +73,11 @@ enum AccountProvider: CaseIterable {
     }
 
     @MainActor
-    func executable(forAPIKey apiKey: String?) throws -> URL {
+    func executable() throws -> URL {
         switch self {
         case .codex: return try CodexExecutable.resolve()
         case .claude: return try ClaudeConnection.executable()
-        case .gemini: return try GeminiConnection.executable(antigravity: apiKey == nil ? nil : false)
+        case .gemini: return try GeminiConnection.executable()
         case .grok: return try GrokConnection.executable()
         }
     }
@@ -83,14 +86,17 @@ enum AccountProvider: CaseIterable {
     /// main actor only once verification succeeds and affected chats are idle.
     @MainActor
     func connect(apiKey: String?, executable: URL, sessions: () -> [Session],
-                 configureQueue: (Session) -> Void, status: (String) -> Void) async throws -> String {
+                 configureQueue: (Session) -> Void, status: (String) -> Void,
+                 signIn: @escaping (AccountProvider, URL, (String) -> Void) async throws -> Void = ProviderSignIn.run) async throws -> String {
+        try Task.checkCancellation()
         if let apiKey {
             guard !apiKey.isEmpty, apiKey.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else {
                 throw CodexConnection.error("Enter the " + keyLabel + " without spaces or line breaks.")
             }
         }
         func affectedChats() throws -> [Session] {
-            guard currentKey != apiKey else { return [] }
+            // An interactive login can replace a CLI account even when no key is set.
+            guard apiKey == nil || currentKey != apiKey else { return [] }
             let chats = sessions().filter { $0.provider == agent }
             guard chats.allSatisfy({ $0.canChangeAccount }) else {
                 throw CodexConnection.error("Finish the active " + title + " task before changing accounts.")
@@ -106,32 +112,30 @@ enum AccountProvider: CaseIterable {
             defer { probe.stop() }
             try await probe.startWithKey(key, executable: executable, directory: AgentInstructions.runtimeDirectory())
             result = "API key configured in Codex. Access is checked when you send a message."
-        case (.codex, nil):
-            try await CodexConnection.ensureLocalSignIn(executable: executable, status: status)
-            result = "Signed in with ChatGPT."
         case (.claude, let key?):
             try await ClaudeConnection.checkAPIKey(key)
             result = "Anthropic accepted the API key."
-        case (.claude, nil):
-            try await ClaudeConnection.ensureLocalSignIn(executable: executable, status: status)
-            result = "Signed in with Claude Code."
         case (.gemini, let key?):
-            guard !GeminiConnection.isAntigravity(executable) else {
-                throw CodexConnection.error("API keys require Gemini CLI. Install ‘gemini’ and connect again.")
-            }
             try await GeminiConnection.checkAPIKey(key)
             result = "Google accepted the Gemini API key."
         case (.grok, let key?):
             try await GrokConnection.checkAPIKey(key)
             result = "xAI accepted the API key."
-        case (.gemini, nil), (.grok, nil):
-            result = "Using existing " + title + " sign-in. Access is checked when you send a message."
+        case (_, nil):
+            try await signIn(self, executable, status)
+            switch self {
+            case .codex: result = "Signed in with ChatGPT."
+            case .claude: result = "Signed in with Claude Code."
+            case .gemini: result = "Signed in with Google."
+            case .grok: result = "Signed in with Grok."
+            }
         }
 
         try Task.checkCancellation()
         let chats = try affectedChats()
         for chat in chats { chat.stop() }
         currentKey = apiKey
+        if apiKey == nil, self == .gemini || self == .grok { prefersSignIn = true }
         for chat in chats { configureQueue(chat) }
         return result
     }

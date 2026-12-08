@@ -12,9 +12,10 @@ final class GeminiTests: XCTestCase {
         let expected = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-argon", "gemini-3.8-flash"]
         XCTAssertEqual(catalog.models(for: .gemini).compactMap(ModelCatalog.identifier), expected)
         try catalog.add(id: "gemini-future", name: "Future Gemini", for: .gemini)
-        catalog.update([["model": "gemini-4-neon"]], for: .gemini)
+        catalog.update([["model": "gemini-4-neon", "displayName": "Gemini 4 Neon"],
+                        ["model": "gemini-4-argon", "displayName": "Gemini 4 Argon"]], for: .gemini)
         let restored = ModelCatalog(defaults: defaults)
-        XCTAssertEqual(Set(restored.models(for: .gemini).compactMap(ModelCatalog.identifier)), Set(expected + ["gemini-future"]))
+        XCTAssertEqual(Set(restored.models(for: .gemini).compactMap(ModelCatalog.identifier)), Set(["gemini-4-neon", "gemini-4-argon", "gemini-future"]))
         XCTAssertFalse(restored.models(for: .codex).contains { ModelCatalog.identifier($0)?.hasPrefix("gemini") == true })
         let selected = InferenceSettings(model: "gemini-4-neon", effort: "default", tier: "default")
         selected.save(to: defaults, provider: .gemini)
@@ -33,7 +34,7 @@ final class GeminiTests: XCTestCase {
         XCTAssertNotNil(controls.first { $0.accessibilityLabel() == "Agent provider" }?.item(withTitle: "Gemini"))
         XCTAssertEqual(controls.first { $0.accessibilityLabel() == "Reasoning effort" }?.isHidden, true)
         XCTAssertEqual(controls.first { $0.accessibilityLabel() == "Speed" }?.isHidden, true)
-        XCTAssertNotNil(picker.item(withTitle: "Gemini 4 Carbon"))
+        XCTAssertNil(picker.item(withTitle: "Gemini 4 Carbon"))
         XCTAssertEqual(picker.selectedItem?.representedObject as? String, "gemini-4-neon")
         let original = InferenceSettings.load(provider: .gemini)
         defer { original.save(provider: .gemini) }

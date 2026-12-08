@@ -303,7 +303,7 @@ final class ProviderAPIKeyTests: XCTestCase {
         do {
             try await GrokConnection.validateAPIKeyConfiguration(executable: executable, project: root, runtime: runtime,
                                                                  environment: environment,
-                                                                 inspection: GrokConfigurationInspection(timeout: 2))
+                                                                 inspection: ProviderMetadataCommand(timeout: 2))
             XCTFail("A stalled preflight must time out")
         } catch { XCTAssertTrue(error.localizedDescription.contains("timed out")) }
         XCTAssertLessThan(Date().timeIntervalSince(started), 4)

@@ -551,7 +551,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     }
 
     private func accountSection(_ controls: ProviderAccountControls) -> NSView {
-        let local = NSStackView(views: [text("Local CLI sign-in"), NSView(), controls.connectLocal])
+        let local = NSStackView(views: [text("Account sign-in"), NSView(), controls.connectLocal])
         let entry = NSStackView(views: [controls.keyField, controls.connectKey])
         let footer = NSStackView(views: [controls.status, NSView(), controls.getKey])
         for line in [local, entry, footer] {
