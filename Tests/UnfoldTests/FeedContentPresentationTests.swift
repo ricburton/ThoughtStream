@@ -35,7 +35,10 @@ final class FeedContentPresentationTests: XCTestCase {
 
     @MainActor
     func testGeneratedJSONIsNotClassifiedAsAnAPIResponse() throws {
-        let json = "{\n" + (0..<24).map { "\"field\($0)\": \($0)" }.joined(separator: ",\n") + "\n}"
+        // Scalar objects are deliberately formatted onto one line. Use an
+        // array so both origins have enough rendered lines to exercise collapse.
+        let json = "{\n\"items\": [\n" + (0..<24).map { "{\"index\": \($0), \"value\": \"Item \($0)\"}" }
+            .joined(separator: ",\n") + "\n]\n}"
         for (kind, origin) in [("Code", FeedContentOrigin.generated), ("Tool", .apiResponse)] {
             let block = try code(StreamRecord(kind: kind, text: json, language: "json"))
             XCTAssertEqual(FeedContentOrigin.read(from: block.0), origin)
@@ -45,6 +48,18 @@ final class FeedContentPresentationTests: XCTestCase {
             } else {
                 guard case .collapsed = layout.collapse else { return XCTFail("API JSON should be compact") }
             }
+            XCTAssertEqual(block.1, json)
+        }
+    }
+
+    @MainActor
+    func testShortJSONStaysFullyVisibleForBothOrigins() throws {
+        let json = #"{"status":"ready","count":2}"#
+        for (kind, origin) in [("Code", FeedContentOrigin.generated), ("Tool", .apiResponse)] {
+            let block = try code(StreamRecord(kind: kind, text: json, language: "json"))
+            XCTAssertEqual(FeedContentOrigin.read(from: block.0), origin)
+            XCTAssertEqual(NativeFeedLayout.code(block.0, source: block.1, label: block.2, width: 600).collapse, .short)
+            XCTAssertTrue(block.0.string.contains("ready"))
             XCTAssertEqual(block.1, json)
         }
     }

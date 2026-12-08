@@ -17,6 +17,10 @@ final class CodexAPIKeyTests: XCTestCase {
             if arg == "-c":
                 name, value = sys.argv[index + 1].split("=", 1)
                 options[name] = value
+        assert options["analytics.enabled"] == "false"
+        assert options["feedback.enabled"] == "false"
+        for name in ["otel.exporter", "otel.trace_exporter", "otel.metrics_exporter"]:
+            assert options[name] == '"none"'
         ephemeral = options.get("cli_auth_credentials_store") == '"ephemeral"'
         if ephemeral:
             assert options["model_provider"] == '"openai"'
@@ -29,7 +33,7 @@ final class CodexAPIKeyTests: XCTestCase {
             assert "OPENAI_API_KEY" not in os.environ
             print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Account routing fixture"}}))
             sys.exit(0)
-        assert ephemeral or sys.argv[1:] == ["app-server"]
+        assert sys.argv[-1] == "app-server"
         assert "OPENAI_API_KEY" not in os.environ and "CODEX_API_KEY" not in os.environ
         account = None if ephemeral else "chatgpt"
         for line in sys.stdin:

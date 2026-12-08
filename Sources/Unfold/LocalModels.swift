@@ -12,6 +12,28 @@ struct LocalRuntime: Equatable, Sendable {
     let name: String
     let baseURL: URL
     let kind: Kind
+    var isCustomEndpoint = false
+
+    var isLoopback: Bool {
+        let host = (baseURL.host ?? "").lowercased()
+        if ["localhost", "::1", "[::1]"].contains(host) { return true }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        return octets.count == 4 && octets.first == "127"
+            && octets.allSatisfy { $0.allSatisfy(\.isNumber) && Int($0).map { (0...255).contains($0) } == true }
+    }
+
+    /// Old releases saved only host and port. These aliases are used only when
+    /// a single configured endpoint matches; they never identify credentials.
+    var legacyEndpointKeys: Set<String> {
+        guard isCustomEndpoint, let host = baseURL.host else { return [] }
+        if let port = baseURL.port { return ["custom:\(host):\(port)"] }
+        return ["custom:" + host, "custom:\(host):\(baseURL.scheme == "https" ? 443 : 80)"]
+    }
+
+    func matchesSavedModel(_ identifier: String) -> Bool {
+        guard let saved = LocalModel.split(identifier)?.runtime else { return false }
+        return saved == key || legacyEndpointKeys.contains(saved)
+    }
 
     static let ollama = LocalRuntime(key: "ollama", name: "Ollama", baseURL: URL(string: "http://127.0.0.1:11434")!, kind: .ollama)
     static let lmStudio = LocalRuntime(key: "lmstudio", name: "LM Studio", baseURL: URL(string: "http://127.0.0.1:1234")!, kind: .openAI)
@@ -28,16 +50,28 @@ struct LocalRuntime: Equatable, Sendable {
         if !text.contains("://") { text = "http://" + text }
         while text.hasSuffix("/") { text.removeLast() }
         if text.hasSuffix("/v1") { text.removeLast(3) }
-        guard let url = URL(string: text), let scheme = url.scheme, ["http", "https"].contains(scheme),
-              let host = url.host, !host.isEmpty else { return nil }
+        guard var components = URLComponents(string: text), let scheme = components.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), let host = components.host?.lowercased(), !host.isEmpty,
+              components.user == nil, components.password == nil, components.query == nil, components.fragment == nil else { return nil }
+        components.scheme = scheme; components.host = host
+        if components.port == (scheme == "https" ? 443 : 80) { components.port = nil }
+        guard let url = components.url else { return nil }
+        if var builtIn = Self.builtIn.first(where: { $0.baseURL == url }) {
+            builtIn.isCustomEndpoint = true
+            return builtIn
+        }
         let label = host + (url.port.map { ":\($0)" } ?? "")
-        return LocalRuntime(key: "custom:" + label, name: label, baseURL: url, kind: .openAI)
+        return LocalRuntime(key: "custom:" + url.absoluteString, name: label + url.path, baseURL: url, kind: .openAI, isCustomEndpoint: true)
     }
 
     static func all(defaults: UserDefaults = .standard) -> [LocalRuntime] {
         var seen = Set<String>()
         let custom = (defaults.stringArray(forKey: customEndpointsKey) ?? []).compactMap(Self.custom)
-        return (builtIn + custom).filter { seen.insert($0.baseURL.absoluteString).inserted }
+        // An explicitly configured endpoint owns its row, including when it
+        // adds authentication to a server at a built-in local address.
+        let configured = Set(custom.map { $0.baseURL.absoluteString })
+        return (builtIn.filter { !configured.contains($0.baseURL.absoluteString) } + custom)
+            .filter { seen.insert($0.baseURL.absoluteString).inserted }
     }
 }
 
@@ -84,7 +118,7 @@ struct LocalRuntimeStatus: Equatable, Sendable {
 }
 
 /// Finds model servers on this Mac. Every request goes to a loopback address
-/// (or one the user added), is unauthenticated and times out quickly, so a
+/// (or one the user added), and times out quickly, so a
 /// stopped runtime costs nothing.
 enum LocalModelFinder {
     static func makeSession() -> URLSession {
@@ -99,13 +133,14 @@ enum LocalModelFinder {
     }
 
     static func discover(runtimes: [LocalRuntime] = LocalRuntime.all(), session: URLSession? = nil,
+                         credentials: LocalEndpointCredentials = .shared,
                          installed: @escaping @Sendable (LocalRuntime) -> Bool = { LocalRuntimeLauncher.isInstalled($0) },
                          downloaded: @escaping @Sendable (LocalRuntime) -> [LocalModel] = { LocalModelDiskScanner.models(for: $0) }) async -> [LocalRuntimeStatus] {
         let session = session ?? makeSession()
         return await withTaskGroup(of: (Int, LocalRuntimeStatus).self) { group in
             for (index, runtime) in runtimes.enumerated() {
                 group.addTask {
-                    let models = await models(of: runtime, session: session)
+                    let models = await models(of: runtime, session: session, credentials: credentials)
                     let disk = downloaded(runtime)
                     var seen = Set<String>()
                     let combined = ((models ?? []) + disk).filter { seen.insert($0.identifier).inserted }
@@ -120,17 +155,22 @@ enum LocalModelFinder {
     }
 
     /// nil when nothing answers at the runtime's address.
-    static func models(of runtime: LocalRuntime, session: URLSession) async -> [LocalModel]? {
+    static func models(of runtime: LocalRuntime, session: URLSession, credentials: LocalEndpointCredentials = .shared) async -> [LocalModel]? {
+        let key = credentials.key(for: runtime)
+        let delegate = key.map { LocalEndpointRedirectPolicy(source: runtime.baseURL, apiKey: $0) }
+        func request(_ path: String) -> URLRequest {
+            var value = URLRequest(url: runtime.baseURL.appendingPathComponent(path))
+            if let key { value.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+            value.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            return value
+        }
         if runtime.key == "lmstudio" {
-            let request = URLRequest(url: runtime.baseURL.appendingPathComponent("api/v1/models"))
-            if let (data, response) = try? await session.data(for: request),
+            if let (data, response) = try? await session.data(for: request("api/v1/models"), delegate: delegate),
                (response as? HTTPURLResponse)?.statusCode == 200,
                let models = parseLMStudio(data, runtime: runtime) { return models }
         }
         let path = runtime.kind == .ollama ? "api/tags" : "v1/models"
-        var request = URLRequest(url: runtime.baseURL.appendingPathComponent(path))
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await session.data(for: request(path), delegate: delegate),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return parse(data, runtime: runtime)
     }
@@ -257,34 +297,75 @@ final class LocalModelRegistry {
     private(set) var statuses: [LocalRuntimeStatus] = []
     private(set) var lastRefresh: Date?
     private var refreshing: Task<[LocalRuntimeStatus], Never>?
-    private let discover: @Sendable () async -> [LocalRuntimeStatus]
+    private var refreshRevision = 0
+    private let discover: (@Sendable () async -> [LocalRuntimeStatus])?
     private let start: @MainActor (LocalRuntime) async -> Bool
     private let canStartRuntime: (LocalRuntime) -> Bool
     private let defaults: UserDefaults
+    private let credentials: LocalEndpointCredentials
     private let load: @MainActor (LocalModel) async throws -> LocalModel
     private var starting: [String: Task<Bool, Never>] = [:]
     private var loading: [String: Task<LocalModel, Error>] = [:]
 
     init(defaults: UserDefaults = .standard,
+         credentials: LocalEndpointCredentials = .shared,
          discover: (@Sendable () async -> [LocalRuntimeStatus])? = nil,
          start: (@MainActor (LocalRuntime) async -> Bool)? = nil,
          canStart: ((LocalRuntime) -> Bool)? = nil,
          load: (@MainActor (LocalModel) async throws -> LocalModel)? = nil) {
         self.defaults = defaults
-        self.discover = discover ?? { await LocalModelFinder.discover() }
+        self.credentials = credentials
+        self.discover = discover
         self.start = start ?? { await LocalRuntimeLauncher.start($0) }
         canStartRuntime = canStart ?? { LocalRuntimeLauncher.canStart($0) }
         self.load = load ?? { try await LocalModelLoader.prepare($0) }
     }
 
     /// Installed runtimes that are not serving but can be started from here.
-    func startableRuntimes(matching key: String? = nil) -> [LocalRuntime] {
-        statuses.filter { !$0.isRunning && canStartRuntime($0.runtime) && (key == nil || $0.runtime.key == key) }.map(\.runtime)
+    func startableRuntimes(matching key: String? = nil, offlineOnly: Bool = false) -> [LocalRuntime] {
+        statuses.filter { !$0.isRunning && canStartRuntime($0.runtime) && (key == nil || $0.runtime.key == key)
+            && (!offlineOnly || $0.runtime.isLoopback) }.map(\.runtime)
     }
     func canStart(_ runtime: LocalRuntime) -> Bool { canStartRuntime(runtime) }
 
     var models: [LocalModel] { statuses.flatMap(\.models) }
     var records: [[String: Any]] { models.map(\.record) }
+
+    @discardableResult
+    func addEndpoint(_ address: String, apiKey: String? = nil) throws -> LocalRuntime {
+        guard let runtime = LocalRuntime.custom(address) else {
+            throw LocalModelClient.error("Enter an HTTP or HTTPS server address without a username, password, query, or fragment.")
+        }
+        try credentials.set(apiKey, for: runtime)
+        var saved = defaults.stringArray(forKey: LocalRuntime.customEndpointsKey) ?? []
+        if !saved.contains(where: { LocalRuntime.custom($0)?.baseURL == runtime.baseURL }) { saved.append(runtime.baseURL.absoluteString) }
+        defaults.set(saved, forKey: LocalRuntime.customEndpointsKey)
+        invalidateRefresh()
+        return runtime
+    }
+
+    func setAPIKey(_ key: String?, for runtime: LocalRuntime) throws {
+        try credentials.set(key, for: runtime)
+        invalidateRefresh()
+    }
+
+    func hasAPIKey(for runtime: LocalRuntime) -> Bool { credentials.key(for: runtime) != nil }
+
+    func removeEndpoint(_ runtime: LocalRuntime) {
+        guard runtime.isCustomEndpoint else { return }
+        credentials.remove(runtime)
+        let saved = (defaults.stringArray(forKey: LocalRuntime.customEndpointsKey) ?? [])
+            .filter { LocalRuntime.custom($0)?.baseURL != runtime.baseURL }
+        defaults.set(saved, forKey: LocalRuntime.customEndpointsKey)
+        statuses.removeAll { $0.runtime.baseURL == runtime.baseURL }
+        invalidateRefresh()
+        NotificationCenter.default.post(name: .localModelsDidChange, object: self)
+    }
+
+    private func invalidateRefresh() {
+        refreshRevision += 1
+        refreshing?.cancel(); refreshing = nil; lastRefresh = nil
+    }
 
     /// Answer the next message with a local model when the Internet is away.
     var usesLocalModelsOffline: Bool {
@@ -304,11 +385,18 @@ final class LocalModelRegistry {
     func refresh() async -> [LocalRuntimeStatus] {
         if let refreshing { return await refreshing.value }
         let discover = discover
+        // Read mutable preferences on the main actor for each scan. Only the
+        // Sendable runtime values cross into concurrent network discovery.
+        let runtimes = discover == nil ? LocalRuntime.all(defaults: defaults) : []
+        let credentials = credentials
+        let revision = refreshRevision
         // The task publishes its own result, so everyone waiting on one scan
         // sees the models it found, whichever of them resumes first.
         let task = Task { @MainActor [weak self] () -> [LocalRuntimeStatus] in
-            let found = await discover()
-            self?.publish(found)
+            let found: [LocalRuntimeStatus]
+            if let discover { found = await discover() }
+            else { found = await LocalModelFinder.discover(runtimes: runtimes, credentials: credentials) }
+            if self?.refreshRevision == revision { self?.publish(found) }
             return found
         }
         refreshing = task
@@ -328,12 +416,14 @@ final class LocalModelRegistry {
     }
 
     /// The model new local chats use: the last one chosen if it is still here.
-    func preferredModel() -> LocalModel? {
+    func preferredModel(offlineOnly: Bool = false) -> LocalModel? {
         let saved = defaults.string(forKey: "thoughtstream.local.model") ?? ""
         let usable = models.filter { model in
-            statuses.contains { $0.runtime == model.runtime && $0.isRunning } || canStartRuntime(model.runtime)
+            (!offlineOnly || model.runtime.isLoopback)
+                && (statuses.contains { $0.runtime == model.runtime && $0.isRunning } || canStartRuntime(model.runtime))
         }
-        return usable.first { $0.identifier == saved } ?? usable.first
+        let preferred = saved.isEmpty ? nil : match(saved)
+        return usable.first { $0.identifier == preferred?.identifier } ?? usable.first
     }
 
     @discardableResult
@@ -387,9 +477,16 @@ final class LocalModelRegistry {
             if await startRuntime(runtime), let model = match(identifier) { return try await prepare(model) }
         }
         if let (runtimeKey, name) = LocalModel.split(identifier) {
-            let runtime = statuses.first { $0.runtime.key == runtimeKey }
+            let legacy = legacyStatuses(for: runtimeKey)
+            if legacy.count > 1 {
+                throw CodexConnection.error("This saved model matches more than one server address. Choose its model server again before sending.")
+            }
+            let runtime = statuses.first { $0.runtime.key == runtimeKey } ?? legacy.first
             if let runtime, runtime.isRunning {
                 throw CodexConnection.error("\(name) is no longer available in \(runtime.runtime.name). Choose another local model.")
+            }
+            if let runtime, runtime.runtime.isCustomEndpoint {
+                throw CodexConnection.error("Could not connect to \(runtime.runtime.name). Check the server address and API key in Settings, then try again.")
             }
             throw CodexConnection.error("\(runtime?.runtime.name ?? "The local runtime") is not running. Start it, then send again.")
         }
@@ -402,8 +499,17 @@ final class LocalModelRegistry {
     private func match(_ identifier: String) -> LocalModel? {
         if identifier.isEmpty { return preferredModel() }
         if let exact = models.first(where: { $0.identifier == identifier }) { return exact }
+        if let (runtimeKey, name) = LocalModel.split(identifier) {
+            let candidates = legacyStatuses(for: runtimeKey)
+            guard candidates.count == 1 else { return nil }
+            return candidates[0].models.first { $0.name == name }
+        }
         // A model added by bare name runs on whichever runtime has it.
-        guard LocalModel.split(identifier) == nil else { return nil }
         return models.first { $0.name == identifier }
+    }
+
+    private func legacyStatuses(for key: String) -> [LocalRuntimeStatus] {
+        guard key.hasPrefix("custom:"), !key.contains("://") else { return [] }
+        return statuses.filter { $0.runtime.legacyEndpointKeys.contains(key) }
     }
 }

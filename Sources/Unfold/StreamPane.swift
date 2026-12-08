@@ -962,6 +962,9 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
                 self.scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); self.scroll.reflectScrolledClipView(self.scroll.contentView)
             }
             self.pendingViewState = nil; self.restoringPosition = false
+            // A restored offset need not emit a new bounds notification. Update
+            // the follow controls once the final position is established.
+            self.publishViewState()
         }
     }
     func revealSearchMatch(record: Int, needle: String) {

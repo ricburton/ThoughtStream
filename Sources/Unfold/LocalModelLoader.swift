@@ -15,11 +15,12 @@ enum LocalModelLoader {
             request.httpMethod = "POST"; request.timeoutInterval = 600
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: ["model": model.name])
-            let (data, response) = try await network.data(for: request)
+            let client = LocalModelClient(runtime: model.runtime, session: network)
+            let (data, response) = try await client.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   json["status"] as? String == "loaded", let instance = json["instance_id"] as? String, !instance.isEmpty else {
-                throw LocalModelClient.error(LocalModelClient.failure(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0, runtime: model.runtime))
+                throw client.responseFailure(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
             }
             var ready = model; ready.instanceID = instance
             return ready

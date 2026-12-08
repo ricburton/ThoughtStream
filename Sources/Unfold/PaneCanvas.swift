@@ -103,6 +103,8 @@ final class PaneCanvasController: NSViewController {
         let origin = scroll.contentView.bounds.origin
         if let layout {
             layout.requestCanvasExtent = nil
+            layout.resizeCanvasWidth = nil
+            layout.columnFillWidth = nil
             layout.beginManualResize = nil
             layout.view.removeFromSuperview(); layout.removeFromParent()
         }
@@ -119,14 +121,24 @@ final class PaneCanvasController: NSViewController {
             return
         }
         controller.beginManualResize = { [weak self, weak controller] in
-            self?.hasCustomSizing = true
-            controller?.paneMinimum = PaneLayout.compactPaneSize
+            guard let self else { return }
+            self.hasCustomSizing = true
+            controller?.paneMinimum = self.manualPaneMinimum(for: self.viewport)
         }
         controller.requestCanvasExtent = { [weak self] vertical, extent in
             guard let self, extent.isFinite, extent > 0 else { return }
             if vertical { self.minimumCanvasSize.width = max(self.minimumCanvasSize.width, extent) }
             else { self.minimumCanvasSize.height = max(self.minimumCanvasSize.height, extent) }
             self.fit()
+        }
+        controller.resizeCanvasWidth = { [weak self] width in
+            guard let self, width.isFinite, width > 0 else { return }
+            self.minimumCanvasSize.width = width
+            self.fit()
+        }
+        controller.columnFillWidth = { [weak self] in
+            guard let self, !self.usesCompactColumnSizing else { return 0 }
+            return self.viewport.width
         }
         addChild(controller)
         controller.view.translatesAutoresizingMaskIntoConstraints = true
@@ -216,6 +228,16 @@ final class PaneCanvasController: NSViewController {
         }
     }
 
+    private func manualPaneMinimum(for viewport: NSSize) -> NSSize {
+        var minimum = PaneLayout.compactPaneSize
+        if usesCompactColumnSizing {
+            // Keep the Rebalance width available when a drag returns to fit.
+            let inset = InterfaceStyle.hasRoundedPanes ? PaneSurface.inset : 0
+            minimum.width = min(minimum.width, PaneLayout.rebalancedColumnWidth(viewport: viewport, paneInset: inset))
+        }
+        return minimum
+    }
+
     func fit() {
         guard let layout, !fitting else { return }
         let available = view.bounds.size
@@ -238,7 +260,11 @@ final class PaneCanvasController: NSViewController {
             return minimum
         }
         let preferred = minimumSizeForViewport(available)
-        let needsNavigation = max(minimumCanvasSize.width, layout.minimumSize(paneMinimum: preferred).width) > available.width + 0.5
+        // After a divider drag the measured widths, rather than the initial
+        // five-across preference, determine how much horizontal room is needed.
+        let preservesMeasuredWidths = hasCustomSizing && minimumCanvasSize.width > 0
+        let navigationMinimum = preservesMeasuredWidths ? manualPaneMinimum(for: available) : preferred
+        let needsNavigation = max(minimumCanvasSize.width, layout.minimumSize(paneMinimum: navigationMinimum).width) > available.width + 0.5
         let footerHeight: CGFloat = needsNavigation ? min(PaneHorizontalNavigation.height, available.height) : 0
         horizontalNavigation.isHidden = !needsNavigation
         let navigationFrame = NSRect(x: 0, y: 0, width: available.width, height: footerHeight)
@@ -249,12 +275,11 @@ final class PaneCanvasController: NSViewController {
         let viewport = viewport
         let minimum = minimumSizeForViewport(viewport)
         // Five-across is the automatic sizing preference, not a divider lock.
-        layout.paneMinimum = hasCustomSizing ? PaneLayout.compactPaneSize : minimum
-        if usesCompactColumnSizing {
-            // The manual compact floor must not prevent five columns from fitting.
-            layout.paneMinimum?.width = min(PaneLayout.compactPaneSize.width, minimum.width)
-        }
-        let needed = layout.minimumSize(paneMinimum: minimum)
+        let manualMinimum = manualPaneMinimum(for: viewport)
+        layout.paneMinimum = hasCustomSizing ? manualMinimum : minimum
+        if usesCompactColumnSizing { layout.paneMinimum?.width = manualMinimum.width }
+        var needed = layout.minimumSize(paneMinimum: minimum)
+        if preservesMeasuredWidths { needed.width = layout.minimumSize.width }
         let size = NSSize(width: max(usesCompactColumnSizing ? 0 : viewport.width, ceil(needed.width), minimumCanvasSize.width),
                           height: max(viewport.height, ceil(needed.height), minimumCanvasSize.height))
         let documentSize = NSSize(width: max(viewport.width, size.width), height: size.height)

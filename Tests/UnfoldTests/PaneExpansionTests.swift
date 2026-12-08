@@ -35,6 +35,56 @@ final class PaneExpansionTests: XCTestCase {
     }
 
     @MainActor
+    func testShrinkingAnExpandedColumnKeepsItsNeighborsAndReducesTheCanvas() throws {
+        let ids = (0..<6).map { _ in UUID() }
+        try withCanvas(PaneLayout.arranged(ids, as: .columns)!, ids: ids) { canvas, controller, window in
+            let split = try XCTUnwrap(controller.children.first as? NSSplitViewController).splitView
+            let before = controller.paneViews.map { $0.frame.width }
+            let originalCanvas = canvas.canvasSize.width
+            split.setPosition(before[0] + 120, ofDividerAt: 0)
+            window.contentView?.layoutSubtreeIfNeeded()
+            split.setPosition(before[0] - 100, ofDividerAt: 0)
+            window.contentView?.layoutSubtreeIfNeeded()
+            canvas.fit()
+            XCTAssertEqual(controller.paneViews[0].frame.width, before[0] - 100, accuracy: 1)
+            for index in 1..<ids.count {
+                XCTAssertEqual(controller.paneViews[index].frame.width, before[index], accuracy: 1)
+            }
+            XCTAssertEqual(canvas.canvasSize.width, originalCanvas - 100, accuracy: 1)
+        }
+    }
+
+    @MainActor
+    func testRebalancedNarrowColumnsHideNavigationAfterAResizeReturnsToFit() throws {
+        let originalStyle = InterfaceStyle.current
+        defer { InterfaceStyle.current = originalStyle }
+        for style in [InterfaceStyle.standard, .roundedPanes] {
+            InterfaceStyle.current = style
+            let ids = (0..<5).map { _ in UUID() }
+            try withCanvas(PaneLayout.arranged(ids, as: .columns)!, ids: ids,
+                           size: NSSize(width: 800, height: 900)) { canvas, controller, window in
+                canvas.shrinkColumnsToMinimum()
+                window.contentView?.layoutSubtreeIfNeeded()
+                XCTAssertFalse(canvas.overflows.horizontal)
+                XCTAssertTrue(canvas.horizontalNavigation.isHidden)
+                let split = try XCTUnwrap(controller.children.first as? NSSplitViewController).splitView
+                let originalWidth = try XCTUnwrap(controller.paneViews.first).frame.width
+                split.setPosition(originalWidth + 20, ofDividerAt: 0)
+                window.contentView?.layoutSubtreeIfNeeded()
+                XCTAssertTrue(canvas.overflows.horizontal)
+                XCTAssertFalse(canvas.horizontalNavigation.isHidden)
+                split.setPosition(originalWidth, ofDividerAt: 0)
+                window.contentView?.layoutSubtreeIfNeeded()
+                canvas.fit()
+                XCTAssertFalse(canvas.overflows.horizontal)
+                XCTAssertTrue(canvas.horizontalNavigation.isHidden,
+                              "A fitting layout must not reserve a horizontal navigation footer")
+                XCTAssertEqual(canvas.viewport.height, 900, accuracy: 1)
+            }
+        }
+    }
+
+    @MainActor
     func testAlignedRowsExpandTogetherWithoutSqueezingTheirNeighbors() throws {
         let ids = (0..<4).map { _ in UUID() }
         let model = PaneLayout.split(vertical: false, fraction: 0.5,
@@ -88,19 +138,19 @@ final class PaneExpansionTests: XCTestCase {
     }
 
     @MainActor
-    private func withCanvas(_ model: PaneLayout, ids: [UUID],
+    private func withCanvas(_ model: PaneLayout, ids: [UUID], size: NSSize = NSSize(width: 2004, height: 900),
                             check: @MainActor (PaneCanvasController, PaneLayoutController, NSWindow) throws -> Void) throws {
         let columns = ids.map { ChatColumn(id: $0) }
         let controller = PaneLayoutController(layout: model,
             columns: Dictionary(uniqueKeysWithValues: columns.map { ($0.columnID, $0) }),
             configureHost: { _, _ in }, resized: {})
         let canvas = PaneCanvasController()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 2004, height: 900),
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentViewController = canvas
         defer { window.close() }
-        window.setContentSize(NSSize(width: 2004, height: 900))
+        window.setContentSize(size)
         canvas.setLayout(controller)
         window.contentView?.layoutSubtreeIfNeeded()
         canvas.fit()

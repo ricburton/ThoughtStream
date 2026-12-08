@@ -14,6 +14,20 @@ final class CodexConnection {
         "-c", "model_provider=\"openai\"",
         "-c", "openai_base_url=\"https://api.openai.com/v1\""
     ]
+    // Per-process overrides also cover users who enabled analytics or OTLP in
+    // their CLI config. Do not change account, model, or update preferences.
+    nonisolated static let privacyArguments = [
+        "-c", "analytics.enabled=false",
+        "-c", "feedback.enabled=false",
+        "-c", "otel.exporter=\"none\"",
+        "-c", "otel.trace_exporter=\"none\"",
+        "-c", "otel.metrics_exporter=\"none\""
+    ]
+
+    nonisolated static func launchArguments(usingAPIKey: Bool, socket: URL? = nil) -> [String] {
+        privacyArguments + (usingAPIKey ? apiKeyArguments : []) + ["app-server"]
+            + (socket.map { ["--listen", "unix://" + $0.path] } ?? [])
+    }
     private static let accountRead = "account/read"
     private static let accountLogin = "account/login/start"
     var onEvent: (([String: Any]) -> Void)?
@@ -123,7 +137,7 @@ final class CodexConnection {
         let task = Process()
         task.executableURL = executable
         task.currentDirectoryURL = directory
-        task.arguments = (ephemeral ? Self.apiKeyArguments : []) + ["app-server"]
+        task.arguments = Self.launchArguments(usingAPIKey: ephemeral)
         task.standardInput = input; task.standardOutput = output; task.standardError = errors
         task.environment = Self.environment(usingAPIKey: ephemeral, inheriting: ProcessInfo.processInfo.environment)
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in

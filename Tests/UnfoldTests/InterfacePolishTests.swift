@@ -80,16 +80,35 @@ final class InterfacePolishTests: XCTestCase {
         window.setContentSize(NSSize(width: 760, height: 480))
         let root = try XCTUnwrap(window.contentView)
         let navigation = try XCTUnwrap(descendants(root).compactMap { $0 as? NSTableView }.first)
+        let contentScroll = try XCTUnwrap(descendants(root).compactMap { $0 as? NSScrollView }
+            .first { !($0.documentView is NSTableView) })
+        let document = try XCTUnwrap(contentScroll.documentView)
         for page in 0..<navigation.numberOfRows {
             navigation.selectRowIndexes(IndexSet(integer: page), byExtendingSelection: false)
             settings.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
             root.layoutSubtreeIfNeeded()
             XCTAssertEqual(root.bounds.width, 760, accuracy: 1, "Switching settings must not shrink the content view")
-            let buttons = descendants(root).compactMap { $0 as? NSButton }.filter { !$0.isHiddenOrHasHiddenAncestor }
-            XCTAssertFalse(buttons.isEmpty)
-            for button in buttons {
-                XCTAssertTrue(root.bounds.contains(button.convert(button.bounds, to: root)), "Clipped settings action: \(button.title)")
+            let controls = descendants(root).compactMap { $0 as? NSControl }.filter {
+                !$0.isHiddenOrHasHiddenAncestor && ($0 is NSButton || ($0 as? NSTextField)?.isEditable == true)
             }
+            XCTAssertFalse(controls.isEmpty)
+            for control in controls {
+                let name = (control as? NSButton)?.title ?? control.accessibilityLabel() ?? "text field"
+                if control.isDescendant(of: document) {
+                    // Tall pages intentionally scroll. Every action must fit its
+                    // document and become fully visible without horizontal scrolling.
+                    let rect = control.convert(control.bounds, to: document)
+                    XCTAssertTrue(document.bounds.insetBy(dx: -1, dy: -1).contains(rect), "Outside settings document: \(name)")
+                    control.scrollToVisible(control.bounds)
+                    root.layoutSubtreeIfNeeded()
+                    let visible = contentScroll.contentView.convert(contentScroll.contentView.bounds, to: document)
+                    XCTAssertTrue(visible.insetBy(dx: -1, dy: -1).contains(rect), "Unreachable settings action: \(name)")
+                    XCTAssertEqual(contentScroll.contentView.bounds.minX, 0, accuracy: 1, "Settings must not scroll horizontally")
+                }
+                XCTAssertTrue(root.bounds.insetBy(dx: -1, dy: -1).contains(control.convert(control.bounds, to: root)), "Clipped settings action: \(name)")
+            }
+            contentScroll.contentView.scroll(to: .zero)
+            contentScroll.reflectScrolledClipView(contentScroll.contentView)
             if let directory = ProcessInfo.processInfo.environment["THOUGHTSTREAM_SETTINGS_PREVIEW"] {
                 let url = URL(fileURLWithPath: directory)
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

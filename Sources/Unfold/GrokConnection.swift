@@ -20,6 +20,14 @@ final class GrokConnection {
     private var sawEnd = false
     private var stopReason: String?
     private var tools: [String: [String: Any]] = [:]
+    private var activeAPIKey: String?
+    private var activeAPIRuntime: APIKeyRuntime?
+    private var preparation: ProviderMetadataCommand?
+    private let apiRuntimeRoot: URL
+
+    init(apiRuntimeRoot: URL? = nil) {
+        self.apiRuntimeRoot = apiRuntimeRoot ?? Self.apiRuntimeDirectory
+    }
 
     /// Prompt JSON above this stays off the command line. macOS ARG_MAX is 1 MiB.
     static let promptJSONLimit = 700_000
@@ -32,7 +40,7 @@ final class GrokConnection {
         let override = UserDefaults.standard.string(forKey: "grokPath")
         let paths = [override].compactMap { $0 } + directories.map { $0 + "/grok" }
         guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            throw CodexConnection.error("Install the Grok CLI, then run ‘grok login’ in Terminal or set XAI_API_KEY. Return here and retry your message.")
+            throw CodexConnection.error("Install Grok CLI, then open Settings → Accounts → Grok to sign in or connect an xAI API key.")
         }
         return URL(fileURLWithPath: path)
     }
@@ -52,6 +60,23 @@ final class GrokConnection {
             args += ["--verbatim", "-p"]
         }
         return args
+    }
+
+    // The official CLI toggles product metrics, traces, external OTLP and feedback independently.
+    nonisolated static let telemetryVariables = ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD",
+                                                 "GROK_TELEMETRY_MIXPANEL_ENABLED", "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"]
+
+    nonisolated static func subprocessEnvironment(from base: [String: String], executable: URL,
+                                                 signIn: Bool = false) -> [String: String] {
+        var environment = base
+        if signIn {
+            environment.removeValue(forKey: apiKeyVariable)
+            environment.removeValue(forKey: "GROK_CODE_XAI_API_KEY")
+        }
+        environment["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", environment["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
+        environment["NO_COLOR"] = "1"
+        for variable in telemetryVariables { environment[variable] = "0" }
+        return environment
     }
 
     /// Image blocks use the ACP prompt shape. Nil means the caller should send text instead.
@@ -88,29 +113,31 @@ final class GrokConnection {
     }
 
     static func listModels(executable: URL) async throws -> [[String: Any]] {
-        let listing = try await Task.detached {
-            let task = Process()
-            task.executableURL = executable
-            task.arguments = ["models"]
-            let output = Pipe(), errors = Pipe()
-            task.standardOutput = output
-            task.standardError = errors
-            try task.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            guard task.terminationStatus == 0 else {
-                throw NSError(domain: "ThoughtStream", code: 1, userInfo: [NSLocalizedDescriptionKey: "‘grok models’ failed. Your saved Grok models are still available."])
-            }
-            return String(decoding: data, as: UTF8.self)
-        }.value
-        let records = parseModels(listing)
+        if let key = sessionAPIKey { return try await models(apiKey: key) }
+        let environment = subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable,
+                                                signIn: AccountProvider.grok.prefersSignIn)
+        let output = try await ProviderMetadataCommand(timeout: 30).run(executable: executable, arguments: ["models"],
+            environment: environment, operation: "Grok model lookup")
+        guard output.status == 0 else { throw CodexConnection.error("Grok could not list models. Check your account in Settings and try again.") }
+        let records = parseModels(String(decoding: output.data, as: UTF8.self))
         guard !records.isEmpty else { throw CodexConnection.error("Grok returned no models. Your saved models are still available.") }
         return records
     }
 
     func send(_ prompt: String, attachments: [ChatAttachment], executable: URL, project: URL,
-              model: String, effort: String, resume: String?, beforeLaunch: () throws -> Void = {}) throws {
-        guard process == nil else { throw CodexConnection.error("Wait for Grok to finish, or stop the current turn.") }
+              model: String, effort: String, resume: String?, beforeLaunch: () throws -> Void = {}) async throws {
+        guard process == nil, preparation == nil else { throw CodexConnection.error("Wait for Grok to finish, or stop the current turn.") }
+        let apiKey = Self.sessionAPIKey
+        let apiRuntime: APIKeyRuntime?
+        if apiKey != nil {
+            apiRuntime = try Self.apiRuntime(resume: resume, root: apiRuntimeRoot)
+        } else {
+            guard resume?.hasPrefix(Self.apiSessionPrefix) != true else {
+                throw CodexConnection.error("This Grok chat uses an API key. Reconnect an API key to resume it, or start a new chat with your existing sign-in.")
+            }
+            apiRuntime = nil
+        }
+        let resume = apiRuntime?.resume ?? resume
         _ = try Session.messageInput(prompt, attachments: attachments)
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("thoughtstream-grok-" + UUID().uuidString)
@@ -143,15 +170,27 @@ final class GrokConnection {
         task.currentDirectoryURL = project
         task.arguments = Self.arguments(model: model, effort: effort, mode: AccessMode.selected, resume: resume,
                                         promptJSON: encoded, attachmentDirectory: attachmentDirectory)
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
-        env["NO_COLOR"] = "1"
+        var env = Self.subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable,
+                                             signIn: apiKey == nil && AccountProvider.grok.prefersSignIn)
+        env = Self.environment(for: apiKey, runtimeDirectory: apiRuntime?.directory, inheriting: env)
+        if let apiRuntime {
+            try Self.prepareAPIKeyRuntime(apiRuntime, model: model)
+            let inspection = ProviderMetadataCommand()
+            preparation = inspection
+            defer { if preparation === inspection { preparation = nil } }
+            try await Self.validateAPIKeyConfiguration(executable: executable, project: project, runtime: apiRuntime,
+                                                      environment: env, inspection: inspection)
+            try Task.checkCancellation()
+            guard preparation === inspection else { throw CancellationError() }
+        }
         task.environment = env
         task.standardInput = stdin
         task.standardOutput = stdout
-        task.standardError = stderr
+        task.standardError = apiKey == nil ? stderr : FileHandle.nullDevice
+        try Task.checkCancellation()
         try beforeLaunch()
         try task.run()
+        activeAPIKey = apiKey; activeAPIRuntime = apiRuntime
         launched = true
         process = task
         let token = UUID(); generation = token
@@ -200,7 +239,8 @@ final class GrokConnection {
         }
     }
 
-    private func receive(_ event: [String: Any]) {
+    private func receive(_ rawEvent: [String: Any]) {
+        let event = ProviderAPIKeyHTTP.redacting(rawEvent, key: activeAPIKey) as! [String: Any]
         onEvent?(["_provider": "grok", "payload": event])
         switch event["type"] as? String {
         case "thought":
@@ -235,10 +275,10 @@ final class GrokConnection {
         case "end":
             sawEnd = true
             stopReason = event["stopReason"] as? String
-            if let id = event["sessionId"] as? String, !id.isEmpty { onSession?(id) }
+            if let id = event["sessionId"] as? String, !id.isEmpty { onSession?(activeAPIRuntime?.sessionID(id) ?? id) }
             if let error = event["error"] as? String, !error.isEmpty { failure = error }
         case "error":
-            if let id = event["sessionId"] as? String, !id.isEmpty { onSession?(id) }
+            if let id = event["sessionId"] as? String, !id.isEmpty { onSession?(activeAPIRuntime?.sessionID(id) ?? id) }
             failure = event["message"] as? String ?? "Grok reported an error."
             if text.isEmpty, let partial = event["text"] as? String, !partial.isEmpty { text = partial }
         default:
@@ -271,19 +311,25 @@ final class GrokConnection {
         if !succeeded && !interrupted {
             let reason = stopReason.map { "Grok stopped (\($0))." }
             let detail = failure ?? reason ?? (stderr.isEmpty ? "Grok exited without a successful result (status \(status))." : stderr)
-            turn["error"] = ["message": detail + "\nIf sign-in is required, run ‘grok login’ in Terminal or set XAI_API_KEY, then retry. Your model must be available to that account."]
+            let guidance = activeAPIKey == nil
+                ? "\nSign in under Settings → Accounts → Grok and check that your account can use this model."
+                : "\nCheck the Grok API key in Settings and the model's availability to that key."
+            turn["error"] = ["message": detail + guidance]
         }
         turnID = nil
         emit("turn/completed", ["turn": turn])
+        activeAPIKey = nil; activeAPIRuntime = nil
     }
 
     func interrupt() {
         interrupted = true
+        preparation?.cancel()
         terminateProcess()
     }
     func stop() {
+        preparation?.cancel(); preparation = nil
         terminateProcess()
-        generation = nil; process = nil; turnID = nil
+        generation = nil; process = nil; turnID = nil; activeAPIKey = nil; activeAPIRuntime = nil
     }
     private func terminateProcess() {
         guard let task = process, task.isRunning else { return }
@@ -293,7 +339,7 @@ final class GrokConnection {
         }
     }
     private func emit(_ method: String, _ params: [String: Any]) {
-        onEvent?(["method": method, "params": params, "_provider": "grok"])
+        onEvent?(["method": method, "params": ProviderAPIKeyHTTP.redacting(params, key: activeAPIKey), "_provider": "grok"])
     }
     private static func display(_ value: Any) -> String {
         if let text = value as? String { return text }

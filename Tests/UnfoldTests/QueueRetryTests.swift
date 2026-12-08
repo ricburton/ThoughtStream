@@ -180,6 +180,48 @@ final class QueueRetryTests: XCTestCase {
         XCTAssertNil(try session.withdrawQueuedChat(sending.id))
         XCTAssertNotNil(session.outbox.pending)
     }
+    @MainActor
+    func testQueuedTransferPreservesSourceWhenDestinationCannotSaveAndCanBeRetried() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = Session(project: root, storageRoot: root)
+        let destination = Session(project: root, storageRoot: root, provider: .local)
+        defer { source.stop(); destination.stop() }
+        try source.enqueueChat("Keep this message", attachments: [], settings: .preferred)
+        let original = try XCTUnwrap(source.outbox.pending)
+        let outboxURL = root.appendingPathComponent(destination.id.uuidString).appendingPathComponent("outbox.json")
+        try FileManager.default.createDirectory(at: outboxURL, withIntermediateDirectories: true)
+        let settings = InferenceSettings(model: "ollama|fixture", effort: "default", tier: "default")
+        XCTAssertThrowsError(try source.transferQueuedChat(original.id, to: destination, settings: settings))
+        XCTAssertEqual(source.outbox.pending?.id, original.id)
+        XCTAssertTrue(source.history.contains { $0.text == "Keep this message" })
+        XCTAssertNil(destination.outbox.pending)
+        try FileManager.default.removeItem(at: outboxURL)
+        XCTAssertTrue(try source.transferQueuedChat(original.id, to: destination, settings: settings))
+        XCTAssertNil(source.outbox.pending)
+        XCTAssertFalse(source.history.contains { $0.text == "Keep this message" })
+        XCTAssertEqual(destination.outbox.pending?.text, "Keep this message")
+        XCTAssertEqual(destination.outbox.pending?.model, "ollama|fixture")
+        XCTAssertTrue(destination.history.contains { $0.text == "Keep this message" })
+    }
+
+    @MainActor
+    func testQueuedTransferRollsBackDestinationIfSourceCannotBeWithdrawn() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = Session(project: root, storageRoot: root)
+        let destination = Session(project: root, storageRoot: root, provider: .local)
+        defer { source.stop(); destination.stop() }
+        try source.enqueueChat("Keep this message", attachments: [], settings: .preferred)
+        let original = try XCTUnwrap(source.outbox.pending)
+        let outboxURL = root.appendingPathComponent(source.id.uuidString).appendingPathComponent("outbox.json")
+        try FileManager.default.removeItem(at: outboxURL)
+        try FileManager.default.createDirectory(at: outboxURL, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try source.transferQueuedChat(original.id, to: destination, settings: .preferred))
+        XCTAssertEqual(source.outbox.pending?.id, original.id)
+        XCTAssertNil(destination.outbox.pending)
+        XCTAssertFalse(destination.history.contains { $0.text == "Keep this message" })
+    }
 }
 
 private actor Counter {

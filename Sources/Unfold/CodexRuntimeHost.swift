@@ -37,7 +37,7 @@ enum CodexRuntimeHost {
         let host = Process()
         host.executableURL = executable
         host.currentDirectoryURL = project
-        host.arguments = ["app-server", "--listen", "unix://" + socket.path]
+        host.arguments = CodexConnection.launchArguments(usingAPIKey: false, socket: socket)
         host.standardInput = FileHandle.nullDevice
         host.standardOutput = output; host.standardError = output
         var environment = ProcessInfo.processInfo.environment

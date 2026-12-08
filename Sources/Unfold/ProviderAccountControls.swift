@@ -25,8 +25,8 @@ final class ProviderAccountControls: NSObject {
     private init(provider: AccountProvider, connect: @escaping Connect) {
         self.provider = provider
         self.connect = connect
-        connectLocal = ThemedButton(title: "Connect " + provider.localLabel, target: nil, action: nil)
-        status = NSTextField(wrappingLabelWithString: "Use your existing " + provider.title + " CLI sign-in.")
+        connectLocal = ThemedButton(title: provider.localActionTitle, target: nil, action: nil)
+        status = NSTextField(wrappingLabelWithString: provider.connectionHint)
         super.init()
         status.font = Typography.caption
         status.textColor = FeedPalette.muted
@@ -45,10 +45,14 @@ final class ProviderAccountControls: NSObject {
         connectKey.action = #selector(useAPIKey)
         connectLocal.action = #selector(useLocal)
         getKey.action = #selector(openDashboard)
+        connectKey.title = provider.currentKey == nil ? Copy.connectKey : Copy.updateKey
     }
 
     @objc private func openDashboard() { NSWorkspace.shared.open(provider.dashboard) }
-    @objc private func useLocal() { begin(key: nil) }
+    @objc private func useLocal() {
+        if let task { task.cancel() }
+        else { begin(key: nil) }
+    }
     @objc private func useAPIKey() {
         let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { keyField.window?.makeFirstResponder(keyField); return }
@@ -60,13 +64,15 @@ final class ProviderAccountControls: NSObject {
 
     private func begin(key: String?) {
         guard task == nil else { return }
-        connectLocal.isEnabled = false
+        connectLocal.isEnabled = key == nil
+        if key == nil { connectLocal.title = "Cancel Sign-in" }
         connectKey.isEnabled = false
         keyField.isEnabled = false
         status.stringValue = "Connecting…"
         task = Task {
             defer {
                 task = nil
+                connectLocal.title = provider.localActionTitle
                 connectLocal.isEnabled = true
                 connectKey.isEnabled = true
                 keyField.isEnabled = true

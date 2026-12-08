@@ -66,7 +66,7 @@ final class AntigravityTests: XCTestCase {
             if behavior == "result-only" { XCTAssertTrue(session.history.contains { $0.text == "Hello 🌍" && $0.isFinalResponse == true }) }
             if behavior == "error" {
                 let error = try XCTUnwrap(turn["error"] as? [String: Any])
-                XCTAssertTrue((error["message"] as? String)?.contains("run ‘agy’") == true)
+                XCTAssertTrue((error["message"] as? String)?.contains("Sign In with Google in Settings → Accounts → Gemini") == true)
                 XCTAssertTrue((error["message"] as? String)?.contains("Authentication required") == true)
             }
             XCTAssertNil(session.retryDroppedTurn(status: "failed", error: "connection reset"))

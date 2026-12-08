@@ -69,6 +69,17 @@ struct LocalModelCapabilities: Equatable {
 struct LocalModelClient {
     let runtime: LocalRuntime
     let session: URLSession
+    private let apiKey: String?
+    private let redirectPolicy: LocalEndpointRedirectPolicy?
+
+    /// Capture once for the entire turn, including tool follow-ups. Changing
+    /// the stored credential cannot mix accounts within a running request.
+    init(runtime: LocalRuntime, session: URLSession, credentials: LocalEndpointCredentials = .shared) {
+        self.runtime = runtime; self.session = session
+        let key = credentials.key(for: runtime)
+        apiKey = key
+        redirectPolicy = key.map { LocalEndpointRedirectPolicy(source: runtime.baseURL, apiKey: $0) }
+    }
 
     nonisolated static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
@@ -129,6 +140,7 @@ struct LocalModelClient {
         var request = URLRequest(url: runtime.baseURL.appendingPathComponent(runtime.kind == .ollama ? "api/chat" : "v1/chat/completions"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey { request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
     }
@@ -140,7 +152,7 @@ struct LocalModelClient {
         request.httpMethod = "POST"; request.timeoutInterval = 5
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["model": model])
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await self.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return LocalModelCapabilities() }
         return Self.capabilities(json)
@@ -155,14 +167,40 @@ struct LocalModelClient {
 
     // MARK: Streaming
 
+    /// The same authenticated transport is used for discovery-adjacent loading
+    /// requests, without allowing a caller to attach this key to another origin.
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            let request = try authorized(request)
+            let result = try await session.data(for: request, delegate: redirectPolicy)
+            if apiKey != nil, let response = result.1 as? HTTPURLResponse, response.statusCode != 200 {
+                throw responseFailure(result.0, status: response.statusCode)
+            }
+            return result
+        } catch { throw safeError(error) }
+    }
+
+    private func authorized(_ request: URLRequest) throws -> URLRequest {
+        guard let redirectPolicy else { return request }
+        guard let secured = redirectPolicy.redirectedRequest(request) else {
+            throw Self.error("The request address does not match this model server.")
+        }
+        return secured
+    }
+
     /// Streams one assistant message. Fragments are delivered as they arrive;
     /// the returned reply holds the complete text, reasoning and tool calls.
     func stream(_ request: URLRequest, onText: (String) -> Void, onReasoning: (String) -> Void) async throws -> LocalReply {
-        let (bytes, response) = try await session.bytes(for: request)
+        do { return try await streamReply(request, onText: onText, onReasoning: onReasoning) }
+        catch { throw safeError(error) }
+    }
+
+    private func streamReply(_ request: URLRequest, onText: (String) -> Void, onReasoning: (String) -> Void) async throws -> LocalReply {
+        let (bytes, response) = try await session.bytes(for: authorized(request), delegate: redirectPolicy)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             var data = Data()
             for try await byte in bytes { data.append(byte); if data.count > 16_384 { break } }
-            throw Self.error(Self.failure(data, status: http.statusCode, runtime: runtime))
+            throw responseFailure(data, status: http.statusCode)
         }
         var parser = LocalStreamParser(kind: runtime.kind)
         for try await line in bytes.lines {
@@ -172,7 +210,7 @@ struct LocalModelClient {
             if !chunk.text.isEmpty { onText(chunk.text) }
             if parser.isDone { break }
         }
-        let tail = parser.finish()
+        let tail = try parser.finish()
         if !tail.reasoning.isEmpty { onReasoning(tail.reasoning) }
         if !tail.text.isEmpty { onText(tail.text) }
         return parser.reply
@@ -180,11 +218,17 @@ struct LocalModelClient {
 
     /// A single short answer, without tools or streaming.
     func complete(model: String, messages: [LocalChatMessage]) async throws -> String {
+        do { return try await completeReply(model: model, messages: messages) }
+        catch { throw safeError(error) }
+    }
+
+    private func completeReply(model: String, messages: [LocalChatMessage]) async throws -> String {
         var request = try chatRequest(model: model, messages: messages, tools: [], contextLength: nil, stream: false)
         request.timeoutInterval = 60
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await self.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            if apiKey != nil { throw authenticatedFailure(status: (response as? HTTPURLResponse)?.statusCode ?? 0) }
             throw Self.error(Self.failure(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0, runtime: runtime))
         }
         let message = json["message"] as? [String: Any]
@@ -192,6 +236,39 @@ struct LocalModelClient {
         var splitter = ThinkTagSplitter()
         let first = splitter.feed(message["content"] as? String ?? ""), rest = splitter.finish()
         return first.text + rest.text
+    }
+
+    func responseFailure(_ data: Data, status: Int) -> NSError {
+        if apiKey == nil { return Self.error(Self.failure(data, status: status, runtime: runtime)) }
+        if [400, 422].contains(status), Self.isToolsRefusal(Self.error(Self.failure(Data(data.prefix(16_384)), status: status, runtime: runtime))) {
+            return Self.error("This server does not support the requested tools.")
+        }
+        return authenticatedFailure(status: status)
+    }
+
+    private func authenticatedFailure(status: Int) -> NSError {
+        let message: String
+        switch status {
+        case 401, 403: message = "The server rejected the API key. Update it in Settings, then try again."
+        case 429: message = "The server reached its request or usage limit. Check the account, then try again."
+        case 300..<400: message = "The server redirected to another address. Enter its final HTTPS API address in Settings."
+        default: message = "The server could not answer (status \(status)). Check the server and try again."
+        }
+        // Do not copy a response body: servers may echo the supplied credential.
+        return NSError(domain: "ThoughtStream.AuthenticatedModel", code: status,
+                       userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private func safeError(_ error: Error) -> Error {
+        guard apiKey != nil else { return error }
+        if error is CancellationError { return error }
+        let value = error as NSError
+        if value.domain == "ThoughtStream.AuthenticatedModel" { return error }
+        if value.domain == NSURLErrorDomain, value.code == NSURLErrorCancelled { return URLError(.cancelled) }
+        // Stream error payloads and transport errors can contain server text or
+        // URLs. Keep only a fixed description before Session persists the error.
+        if Self.isToolsRefusal(error) { return Self.error("This server does not support the requested tools.") }
+        return Self.error("The authenticated server could not complete the request. Check its connection and API key, then try again.")
     }
 
     nonisolated static func failure(_ data: Data, status: Int, runtime: LocalRuntime) -> String {
@@ -223,7 +300,10 @@ struct LocalStreamParser {
             payload = String(payload.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if payload == "[DONE]" { isDone = true; return ("", "") }
         }
-        guard !payload.isEmpty, let json = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] else { return ("", "") }
+        guard !payload.isEmpty else { return ("", "") }
+        guard let json = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] else {
+            throw LocalModelClient.error("The model server returned a malformed response. Try again.")
+        }
         if let error = json["error"] {
             throw LocalModelClient.error((error as? String) ?? ((error as? [String: Any])?["message"] as? String) ?? "The local model reported an error.")
         }
@@ -233,13 +313,17 @@ struct LocalStreamParser {
             reasoning += message["thinking"] as? String ?? ""
             text += message["content"] as? String ?? ""
             for call in message["tool_calls"] as? [[String: Any]] ?? [] {
-                guard let function = call["function"] as? [String: Any], let name = function["name"] as? String else { continue }
+                guard let function = call["function"] as? [String: Any], let name = function["name"] as? String,
+                      !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw LocalModelClient.error("The model returned a malformed function call. Try again.")
+                }
                 reply.toolCalls.append(LocalToolCall(id: call["id"] as? String ?? UUID().uuidString, name: name,
-                                                     arguments: Self.arguments(function["arguments"])))
+                                                     arguments: try Self.arguments(function["arguments"])))
             }
             if json["done"] as? Bool == true { isDone = true }
         } else {
-            let delta = (json["choices"] as? [[String: Any]])?.first?["delta"] as? [String: Any] ?? [:]
+            let choice = (json["choices"] as? [[String: Any]])?.first
+            let delta = choice?["delta"] as? [String: Any] ?? [:]
             reasoning += delta["reasoning_content"] as? String ?? delta["reasoning"] as? String ?? ""
             text += delta["content"] as? String ?? ""
             for (position, call) in (delta["tool_calls"] as? [[String: Any]] ?? []).enumerated() {
@@ -252,7 +336,16 @@ struct LocalStreamParser {
                 if let fragment = function["arguments"] as? String { partial.arguments += fragment }
                 else if let object = function["arguments"] as? [String: Any],
                         let data = try? JSONSerialization.data(withJSONObject: object) { partial.arguments = String(decoding: data, as: UTF8.self) }
+                else if function["arguments"] != nil {
+                    throw LocalModelClient.error("The model returned malformed function arguments. Try again.")
+                }
                 partialCalls[index] = partial
+            }
+            if let reason = choice?["finish_reason"] as? String, !reason.isEmpty {
+                guard ["stop", "tool_calls"].contains(reason) else {
+                    throw LocalModelClient.error("The model stopped before completing its reply. Try again.")
+                }
+                isDone = true
             }
         }
         let split = splitter.feed(text)
@@ -261,15 +354,23 @@ struct LocalStreamParser {
         return (split.text, reasoning + split.reasoning)
     }
 
-    mutating func finish() -> (text: String, reasoning: String) {
+    mutating func finish() throws -> (text: String, reasoning: String) {
+        guard isDone else {
+            throw LocalModelClient.error("The model response ended before it was complete. Try again.")
+        }
         let tail = splitter.finish()
         reply.text += tail.text; reply.reasoning += tail.reasoning
         for index in partialCalls.keys.sorted() {
-            guard let call = partialCalls[index], !call.name.isEmpty else { continue }
+            guard let call = partialCalls[index], !call.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw LocalModelClient.error("The model returned a malformed function call. Try again.")
+            }
             reply.toolCalls.append(LocalToolCall(id: call.id.isEmpty ? UUID().uuidString : call.id, name: call.name,
-                                                 arguments: Self.arguments(call.arguments)))
+                                                 arguments: try Self.arguments(call.arguments)))
         }
         partialCalls.removeAll()
+        guard !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !reply.toolCalls.isEmpty else {
+            throw LocalModelClient.error("The model server returned no answer. Try again.")
+        }
         return tail
     }
 
@@ -280,10 +381,12 @@ struct LocalStreamParser {
     }
 
     /// Runtimes send arguments as an object or as a JSON string of one.
-    static func arguments(_ value: Any?) -> [String: Any] {
+    static func arguments(_ value: Any?) throws -> [String: Any] {
         if let object = value as? [String: Any] { return object }
         guard let text = value as? String, !text.isEmpty,
-              let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return [:] }
+              let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
+            throw LocalModelClient.error("The model returned malformed function arguments. Try again.")
+        }
         return object
     }
 }
