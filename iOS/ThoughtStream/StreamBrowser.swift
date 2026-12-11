@@ -57,6 +57,11 @@ private enum ChatZoom: String {
     }
 }
 
+private struct AccountSheet: Identifiable {
+    let streamID: UUID?
+    var id: UUID? { streamID }
+}
+
 struct StreamBrowser: View {
     @EnvironmentObject var workspace: Workspace
     @SceneStorage("primaryStream") private var primary = ""
@@ -69,11 +74,10 @@ struct StreamBrowser: View {
     @GestureState private var isPinching = false
     @State private var matchedEntry: UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var accountsOpen = false
+    @State private var accountSheet: AccountSheet?
     @State private var navigatorOpen = false
     @State private var overviewDensity: CGFloat = 1
 
-    @State private var accountTarget: UUID?
     @State private var commandsOpen = false
     @State private var pendingCommand: (() -> Void)?
     @AppStorage("chatActivityLogs") private var showLogs = false
@@ -150,10 +154,10 @@ struct StreamBrowser: View {
         .onChange(of: streams.map(\.id), initial: true) { _, ids in
             if !ids.contains(where: { $0.uuidString == primary }) { primary = ids.first?.uuidString ?? "" }
         }
-        .sheet(isPresented: $accountsOpen) {
-            AccountsView(attachTo: accountTarget) { id in
+        .sheet(item: $accountSheet) { sheet in
+            AccountsView(attachTo: sheet.streamID) { id in
                 changeZoom(.one, at: id)
-                accountsOpen = false
+                accountSheet = nil
             }
         }
         .alert("Workspace", isPresented: Binding(get: { workspace.notice != nil }, set: { if !$0 { workspace.notice = nil } })) {
@@ -272,8 +276,8 @@ struct StreamBrowser: View {
     }
 
     private func showAccounts(for stream: ThoughtStream? = nil) {
-        accountTarget = stream.flatMap { $0.needsAccount || $0.accountID != nil ? $0.id : nil }
-        accountsOpen = true
+        let target = stream.flatMap { $0.needsAccount || $0.accountID != nil ? $0.id : nil }
+        accountSheet = AccountSheet(streamID: target)
     }
 
     private func move(_ delta: Int) {

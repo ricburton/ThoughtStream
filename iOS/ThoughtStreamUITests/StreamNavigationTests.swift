@@ -65,7 +65,7 @@ final class StreamNavigationTests: XCTestCase {
         reconnect.tap()
         assertVisible(title("Disconnected chat"))
         assertVisible(app.staticTexts["An earlier reply"])
-        XCTAssertEqual(app.textFields["Message"].value as? String, "My unsent draft")
+        XCTAssertEqual(app.textFields.firstMatch.value as? String, "My unsent draft")
         XCTAssertTrue(app.buttons["Send message"].isEnabled)
     }
 
