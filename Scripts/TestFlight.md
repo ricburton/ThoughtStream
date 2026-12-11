@@ -39,6 +39,23 @@ iOS/dev upload --archive /absolute/path/ThoughtStream.xcarchive \
 The wrapper rejects an exact build number already present on App Store
 Connect. A failed or uncertain upload is never repeated automatically.
 
+### Using a signed-in Xcode account
+
+On a Mac with Xcode cloud signing and no App Store Connect API key, confirm
+the new build number is unused in App Store Connect first. For a device
+archive, run the following in the signed-in user's session.
+
+```sh
+iOS/dev upload --xcode-account --archive /absolute/path/ThoughtStream.xcarchive \
+  --team-id Y2V76WXBUQ --bundle-id app.thoughtstream.mobile \
+  --version 0.1.0 --build-number 13 --receipt /absolute/path/build-13/testflight.json
+```
+
+This explicit mode uses Xcode for signing and upload. It cannot preflight
+Apple's build list or inspect groups. A successful upload returns exit code
+2 and a pending receipt. Use `iOS/dev finalize --resume` with API credentials
+to check processing and distribute the build. Reuse the receipt for all checks.
+
 ## Finish an existing upload
 
 ```sh

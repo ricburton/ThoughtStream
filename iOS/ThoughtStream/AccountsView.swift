@@ -3,7 +3,7 @@ import SwiftUI
 struct AccountsView: View {
     @EnvironmentObject var workspace: Workspace
     @Environment(\.dismiss) var dismiss
-    var reconnectingStreamID: UUID? = nil
+    var attachTo: UUID? = nil
     var open: (UUID) -> Void
     @State private var provider = Provider.openAI
     @State private var name = ""
@@ -17,17 +17,24 @@ struct AccountsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    NavigationLink {
+                        ChatGPTToolsSetup()
+                    } label: {
+                        Label("Connect to ChatGPT", systemImage: "bubble.left.and.bubble.right")
+                    }
+                }
                 if !workspace.library.accounts.isEmpty {
                     Section("Connected accounts") {
                         ForEach(workspace.library.accounts) { account in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(account.name).font(.headline)
                                 Text(account.provider.rawValue + " · " + account.model).font(.caption).foregroundStyle(.secondary)
-                                Button(reconnectingStreamID == nil ? "New stream" : "Reconnect chat") {
+                                Button(attachTo == nil ? "New stream" : "Reconnect chat") {
                                     do {
-                                        if let reconnectingStreamID {
-                                            try workspace.reconnect(reconnectingStreamID, to: account.id)
-                                            open(reconnectingStreamID)
+                                        if let attachTo {
+                                            try workspace.reconnect(attachTo, to: account.id)
+                                            open(attachTo)
                                         } else {
                                             open(try workspace.newStream(for: account))
                                         }
@@ -63,10 +70,9 @@ struct AccountsView: View {
                         Button("Check API key") { verify() }
                             .disabled(cleanKey.isEmpty)
                     } else {
-                        Button(reconnectingStreamID == nil ? "Connect and open stream" : "Connect and return to chat") {
+                        Button(attachTo == nil ? "Connect and open stream" : "Connect and return to chat") {
                             do {
-                                let id = try workspace.connect(name: cleanName, provider: provider, model: model, key: cleanKey,
-                                                               to: reconnectingStreamID)
+                                let id = try workspace.connect(name: cleanName, provider: provider, model: model, key: cleanKey, attachTo: attachTo)
                                 key = ""
                                 open(id)
                             } catch { self.error = error.localizedDescription }
@@ -78,7 +84,10 @@ struct AccountsView: View {
                 if let error { Section { Text(error).font(.footnote).foregroundStyle(.red) } }
             }
             .navigationTitle("Agent accounts")
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                KeyboardDismissToolbar()
+            }
             .onChange(of: provider) { _, _ in clearVerification() }
             .onChange(of: key) { _, _ in clearVerification() }
             .confirmationDialog("Disconnect \(removal?.name ?? "account")?", isPresented: Binding(
@@ -105,8 +114,37 @@ struct AccountsView: View {
         error = nil
         Task {
             defer { busy = false }
-            do { models = try await provider.models(key: cleanKey) }
+            do {
+                models = try await provider.models(key: cleanKey)
+                if !models.contains(model) { model = models.first ?? "" }
+            }
             catch { self.error = error.localizedDescription }
         }
+    }
+}
+
+private struct ChatGPTToolsSetup: View {
+    var body: some View {
+        Form {
+            Section {
+                externalLink("Set up Gmail", systemImage: "envelope", url: URL(string: "https://chatgpt.com/plugins/gmail")!)
+                externalLink("Browse plugins", systemImage: "square.grid.2x2", url: URL(string: "https://chatgpt.com/plugins")!)
+            } footer: {
+                Text("Choose a plugin in ChatGPT and connect the account you want to use.")
+            }
+            Section {
+                externalLink("Open ChatGPT", systemImage: "bubble.left.and.bubble.right", url: URL(string: "https://chatgpt.com/#native")!)
+            } footer: {
+                Text("Use your connected tools in a ChatGPT conversation. Mention @Gmail to search your inbox.")
+            }
+        }
+        .navigationTitle("ChatGPT tools")
+    }
+
+    private func externalLink(_ title: String, systemImage: String, url: URL) -> some View {
+        Link(destination: url) {
+            Label(title, systemImage: systemImage)
+        }
+        .accessibilityIdentifier(url.absoluteString)
     }
 }

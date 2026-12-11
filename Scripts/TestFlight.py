@@ -478,6 +478,8 @@ def parser():
     result.add_argument("--issuer-id")
     result.add_argument("--key-path", type=Path)
     result.add_argument("--team-id", default=os.getenv("ASC_TEAM_ID"))
+    result.add_argument("--xcode-account", action="store_true",
+                        help="Upload an archive via the signed-in Xcode account, then pause for API finalization")
     return result
 
 
@@ -494,9 +496,16 @@ def main(argv=None):
         raise ReleaseError("Timeout must be nonnegative and poll interval must be between 0 and 60 seconds.")
     if args.receipt and args.receipt.exists() and (not args.resume or args.receipt.resolve() != args.resume.resolve()):
         raise ReleaseError("The receipt already exists. Use --resume to preserve its upload history, or choose a new --receipt path.")
-    credentials = Credentials(args)
-    xcode_arguments = credentials.xcode_arguments() if args.command in {"release", "upload"} and not args.resume else []
-    api = AppleAPI(credentials)
+    if args.xcode_account:
+        if args.command != "upload" or args.resume or not args.archive:
+            raise ReleaseError("--xcode-account requires a new upload with --archive.")
+        if not all((args.team_id, args.bundle_id, args.version, args.build_number, args.receipt)):
+            raise ReleaseError("Xcode account uploads require --team-id, --bundle-id, --version, --build-number and --receipt.")
+        api, xcode_arguments = None, []
+    else:
+        credentials = Credentials(args)
+        xcode_arguments = credentials.xcode_arguments() if args.command in {"release", "upload"} and not args.resume else []
+        api = AppleAPI(credentials)
     receipt = json.loads(args.resume.read_text()) if args.resume else {"schema_version": 1, "created_at": timestamp()}
     if args.resume and args.command == "release":
         raise ReleaseError("Resume with finalize, not release; a resume never builds or uploads again.")
@@ -558,6 +567,12 @@ def main(argv=None):
     path = args.receipt or args.resume or (work or Path(tempfile.mkdtemp(prefix="thoughtstream-testflight-"))) / "testflight.json"
     if path.exists() and (not args.resume or path.resolve() != args.resume.resolve()):
         raise ReleaseError("The receipt already exists. Use --resume to preserve its upload history, or choose a new --receipt path.")
+    if args.xcode_account:
+        # Without API access we cannot check Apple's build list. Reserve the
+        # receipt exclusively so concurrent jobs cannot both start this upload.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600, exist_ok=False)
+        receipt["upload_authentication"] = "xcode_account"
     finalizer = Finalizer(api, receipt, path, timeout=args.timeout, interval=args.poll_interval)
     finalizer.save()
     print("TestFlight receipt: " + str(path), flush=True)
@@ -567,9 +582,10 @@ def main(argv=None):
                 raise ReleaseError("upload requires --archive.")
             # Preflight credentials, app and group before uploading. The receipt
             # marks the attempt first: uncertain uploads are never repeated.
-            finalizer.app_and_group()
-            if finalizer.matching_build(receipt["app_id"]):
-                raise ReleaseError("This exact build already exists. Use finalize, not upload.")
+            if api is not None:
+                finalizer.app_and_group()
+                if finalizer.matching_build(receipt["app_id"]):
+                    raise ReleaseError("This exact build already exists. Use finalize, not upload.")
             work = work or path.parent
             options = {"method": "app-store-connect", "destination": "upload", "signingStyle": "automatic",
                        "manageAppVersionAndBuildNumber": False, "uploadSymbols": True}
@@ -582,6 +598,9 @@ def main(argv=None):
             run_xcode(["-exportArchive", "-archivePath", str(args.archive.resolve()), "-exportPath", str(work / "Export"),
                        "-exportOptionsPlist", str(options_path), "-allowProvisioningUpdates", *xcode_arguments], work / "upload.log")
             finalizer.save(upload_command_succeeded_at=timestamp())
+            if args.xcode_account:
+                raise Pending("Xcode uploaded the archive. Processing and group availability need verification. "
+                              "Resume with iOS/dev finalize --resume " + str(path))
         result = finalizer.run(inspect_only=args.command == "status")
         print(json.dumps({key: result.get(key) for key in ("identity", "outcome", "group_name", "group_assigned", "processing_state", "internal_state", "external_state", "review_state")}, indent=2))
         return 0

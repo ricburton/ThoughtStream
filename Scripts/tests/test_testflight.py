@@ -450,6 +450,45 @@ class TestFlightTests(unittest.TestCase):
                              AssertionError("Existing receipt must be preserved"))
         self.assertEqual(self.path.read_text(), original)
 
+    def test_xcode_account_upload_requires_verification_and_cannot_be_replayed(self):
+        archive = self.archive(Path(self.temp.name) / "ThoughtStream.xcarchive")
+        args = ["upload", "--xcode-account", "--archive", str(archive), "--receipt", str(self.path),
+                "--team-id", "TEAM", "--bundle-id", "app.thoughtstream.mobile",
+                "--version", "0.1.0", "--build-number", "3"]
+        with mock.patch.object(tf, "run_xcode") as xcode, mock.patch.object(tf, "Credentials") as credentials, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(tf.main(args), 2)
+            credentials.assert_not_called()
+            command = xcode.call_args.args[0]
+            self.assertIn("-allowProvisioningUpdates", command)
+            self.assertNotIn("-authenticationKeyPath", command)
+            options = Path(command[command.index("-exportOptionsPlist") + 1])
+            self.assertEqual(plistlib.loads(options.read_bytes())["teamID"], "TEAM")
+            receipt = json.loads(self.path.read_text())
+            self.assertEqual(receipt["outcome"], "pending")
+            self.assertIn("upload_command_succeeded_at", receipt)
+            self.assertNotIn("group_assigned", receipt)
+            with self.assertRaisesRegex(tf.ReleaseError, "receipt already exists"):
+                tf.main(args)
+            xcode.assert_called_once()
+        result, xcode = self.run_command(FakeApple(), ["finalize", "--resume", str(self.path), "--poll-interval", "0.01"],
+                                          AssertionError("Resume must never upload again"))
+        self.assertEqual(result, 0)
+        xcode.assert_not_called()
+        self.assertEqual(json.loads(self.path.read_text())["outcome"], "testing")
+
+    def test_xcode_account_refuses_incomplete_or_mismatched_build_identity(self):
+        archive = self.archive(Path(self.temp.name) / "ThoughtStream.xcarchive")
+        args = ["upload", "--xcode-account", "--archive", str(archive), "--receipt", str(self.path)]
+        with mock.patch.object(tf, "run_xcode") as xcode:
+            with self.assertRaisesRegex(tf.ReleaseError, "require --team-id"):
+                tf.main(args)
+            with self.assertRaisesRegex(tf.ReleaseError, "does not match"):
+                tf.main(args + ["--team-id", "TEAM", "--bundle-id", "app.thoughtstream.mobile",
+                                "--version", "0.1.0", "--build-number", "4"])
+            xcode.assert_not_called()
+        self.assertFalse(self.path.exists())
+
     def test_jwt_only_upload_fails_before_recording_an_attempt(self):
         archive = self.archive(Path(self.temp.name) / "ThoughtStream.xcarchive")
         with mock.patch.dict(tf.os.environ, {"ASC_JWT": "fixture-token"}, clear=True), \
