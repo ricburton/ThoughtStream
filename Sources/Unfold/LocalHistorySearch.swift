@@ -235,7 +235,9 @@ extension LocalHistorySearch {
     }
     static func stamp(_ url: URL, format: Format) -> String {
         let urls = format == .thoughtStream ? ["history-v1.json", "history-v1.backup.json", "history-journal.jsonl", "session.json", "feed.json"].map { url.appendingPathComponent($0) } : [url]
-        return urls.map { file in
+        // Older native entries were indexed from the checkpoint alone and can have stale titles.
+        let version = format == .thoughtStream ? "journal-metadata-v2:" : ""
+        return version + urls.map { file in
             let attributes = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             return "\(attributes?.contentModificationDate?.timeIntervalSince1970 ?? 0):\(attributes?.fileSize ?? 0)"
         }.joined(separator: ";")
@@ -258,7 +260,7 @@ extension LocalHistorySearch {
     }
     static func read(_ url: URL, format: Format, names: [String: Name]) -> Document? {
         if format == .thoughtStream {
-            guard let data = ConversationStore.snapshot(in: url)?.metadata ?? (try? Data(contentsOf: url.appendingPathComponent("session.json"))),
+            guard let data = ConversationStore.metadata(in: url),
                   let meta = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let project = meta["project"] as? String else { return nil }
             let records = ConversationStore(folder: url).load()
             guard records.contains(where: { ["You", "Agent"].contains($0.kind) }),

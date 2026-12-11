@@ -1851,6 +1851,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         column.stream.resumeLiveActivity(animated: true)
         column.conversation.resumeLiveActivity(animated: true)
         var settings = inferenceSession === s ? chosenSettings : s.inferenceSettings
+        let automaticCodexModel = s.usesAutomaticCodexModel
         column.sendButton.isEnabled = false
         column.stream.status.stringValue = s.ready ? "Sending…" : "Connecting to \(s.provider.label)…"
         run {
@@ -1864,9 +1865,10 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                 s.report(.system, "No Internet connection. \(model.name) is answering on this Mac. Turn this off in Settings → Local Models.")
                 if self.inferenceSession === s { self.refreshProviderControls() }
             }
-            settings.save(provider: s.provider)
+            if s.provider != .codex { settings.save(provider: s.provider) }
             self.configureQueue(for: s)
-            try s.enqueueChat(submittedText, attachments: attachments, settings: settings)
+            try s.enqueueChat(submittedText, attachments: attachments, settings: settings,
+                              usesAutomaticCodexModel: s.provider == .codex && automaticCodexModel)
             if self.drafts[s.id]?.trimmingCharacters(in: .whitespacesAndNewlines) == value { self.drafts[s.id] = "" }
             if column.session === s, column.prompt.string.trimmingCharacters(in: .whitespacesAndNewlines) == value {
                 column.prompt.string = ""; column.prompt.needsDisplay = true

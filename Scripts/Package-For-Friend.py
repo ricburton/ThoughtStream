@@ -89,21 +89,23 @@ run("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=analysis)
 node_archive = work / "node-v22.23.2-darwin-arm64.tar.gz"
 if not node_archive.exists():
     download("https://nodejs.org/dist/v22.23.2/node-v22.23.2-darwin-arm64.tar.gz", node_archive)
-assert sha256(node_archive) == "61130f394c1630d211dd50aecc4353d379480f36d3ac913cd85dbba1aed585c6", "Node checksum mismatch"
+if sha256(node_archive) != "61130f394c1630d211dd50aecc4353d379480f36d3ac913cd85dbba1aed585c6":
+    raise SystemExit("Node checksum mismatch")
 run("tar", "-xzf", node_archive, "-C", work)
 node = work / "node-v22.23.2-darwin-arm64"
 shutil.copy2(node / "bin/node", analysis / "node")
 
-codex_integrity = "pDizgOUAtq3/k3AbUFHbaU19WpYKCja+oFpNSTLKrDQj4lTUNSDuTPJip4uQVn2/1EipQdpQrGMOQBVuI1znAA=="
-codex_archive = work / "codex-0.164.0-darwin-arm64.tgz"
+codex_integrity = "fkt62/+9me24/hk4qhAR/1TZa32xDOIjk9G3kG2F1ylcopsKMnvGlKELkLk3iSJL8XAkQ/M7hZYGEvQdwAbNPA=="
+codex_archive = work / "codex-0.177.1-darwin-arm64.tgz"
 if not codex_archive.exists():
     cached = ROOT / "build/codex-download/codex.tgz"
     if cached.exists() and base64.b64encode(hashlib.file_digest(cached.open("rb"), "sha512").digest()).decode() == codex_integrity:
         shutil.copy2(cached, codex_archive)
     else:
-        download("https://registry.npmjs.org/@openai/codex/-/codex-0.164.0-darwin-arm64.tgz", codex_archive)
+        download("https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-darwin-arm64.tgz", codex_archive)
 digest = base64.b64encode(hashlib.file_digest(codex_archive.open("rb"), "sha512").digest()).decode()
-assert digest == codex_integrity, "Codex checksum mismatch"
+if digest != codex_integrity:
+    raise SystemExit("Codex checksum mismatch")
 codex_unpacked = work / "Codex"
 codex_unpacked.mkdir(exist_ok=True)
 run("tar", "-xzf", codex_archive, "-C", codex_unpacked)
@@ -111,13 +113,13 @@ run("ditto", "--norsrc", "--noextattr", codex_unpacked / "package/vendor/aarch64
 licenses = resources / "Licenses"
 licenses.mkdir()
 shutil.copy2(node / "LICENSE", licenses / "Node-LICENSE.txt")
-codex_license = work / "Codex-0.164.0-LICENSE"
+codex_license = work / "Codex-0.177.1-LICENSE"
 if not codex_license.exists():
-    download("https://raw.githubusercontent.com/openai/codex/rust-v0.164.0/LICENSE", codex_license)
+    download("https://raw.githubusercontent.com/openai/codex/rust-v0.177.1/LICENSE", codex_license)
 shutil.copy2(codex_license, licenses / "Codex-LICENSE.txt")
 shutil.copy2(source / "Sources/Unfold/Tools/ruff-LICENSE", licenses / "Ruff-LICENSE.txt")
 shutil.copy2(scratch / "checkouts/Sparkle/LICENSE", licenses / "Sparkle-LICENSE.txt")
-(licenses / "Third-Party-Notices.txt").write_text("""ThoughtStream includes Codex 0.164.0 (OpenAI, Apache-2.0), Node.js 22.23.2,
+(licenses / "Third-Party-Notices.txt").write_text("""ThoughtStream includes Codex 0.177.1 (OpenAI, Apache-2.0), Node.js 22.23.2,
 Ruff 0.17.1, and the JavaScript dependencies pinned in CodeAnalysis/package-lock.json.
 The Sparkle 2.10.1 updater is included under its license in Sparkle-LICENSE.txt.
 Codex's voice dependencies include their notices, licenses, and source links under
@@ -194,7 +196,7 @@ REMOVE
 Quit ThoughtStream and move it from Applications to the Bin. This leaves your
 chats and settings on your Mac so reinstalling does not discard them.
 
-Bundled versions: ThoughtStream {VERSION} ({BUILD}), Codex 0.164.0, Node 22.23.2, Ruff 0.17.1.
+Bundled versions: ThoughtStream {VERSION} ({BUILD}), Codex 0.177.1, Node 22.23.2, Ruff 0.17.1.
 """
 guide = guide.replace("{VERSION}", version).replace("{BUILD}", build)
 (folder / "START HERE.txt").write_text(guide)

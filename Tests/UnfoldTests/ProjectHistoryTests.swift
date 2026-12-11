@@ -115,6 +115,17 @@ final class ProjectHistoryTests: XCTestCase {
         func descend(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descend) }
         let controller = try XCTUnwrap(workspace.window?.contentViewController)
         let sidebar = try XCTUnwrap(descend(controller.view).compactMap { $0 as? NSTableView }.first { $0.accessibilityLabel() == "Projects" })
+        func rowNamed(_ title: String) -> Int? {
+            (0..<sidebar.numberOfRows).first {
+                (workspace.tableView(sidebar, viewFor: nil, row: $0) as? NSTableCellView)?.textField?.stringValue == title
+            }
+        }
+        func waitForDiscovery(rows: Int) async throws {
+            let deadline = Date().addingTimeInterval(10)
+            while (sidebar.numberOfRows != rows || rowNamed("Recovered chat") == nil), Date() < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
         var imported: [UUID] = []
         defer {
             workspace.stopAll(); workspace.window?.close()
@@ -130,19 +141,17 @@ final class ProjectHistoryTests: XCTestCase {
         disclosure.performClick(nil)
         // Complete A's discovery while B is visible.
         workspace.selectProject(b.path)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await waitForDiscovery(rows: 5)
         XCTAssertTrue(columns(controller).first?.session === other)
         XCTAssertEqual(sidebar.numberOfRows, 5, "Both provider pages must deduplicate existing and closed threads")
         workspace.selectProject(a.path)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await waitForDiscovery(rows: 4)
         let pane = try XCTUnwrap(columns(controller).first)
         XCTAssertTrue(pane.session === existing)
         XCTAssertEqual(pane.prompt.string, "Keep my draft")
         XCTAssertEqual(columns(controller).compactMap { $0.session?.id }, [existing.id], "Discovery must not open historical chats")
         func click(_ title: String) throws {
-            let row = try XCTUnwrap((0..<sidebar.numberOfRows).first {
-                (workspace.tableView(sidebar, viewFor: nil, row: $0) as? NSTableCellView)?.textField?.stringValue == title
-            })
+            let row = try XCTUnwrap(rowNamed(title))
             sidebar.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(sidebar.action), to: sidebar.target, from: sidebar))
         }
@@ -161,7 +170,7 @@ final class ProjectHistoryTests: XCTestCase {
         workspace.toggleProjectHistory(a.path)
         XCTAssertEqual(sidebar.numberOfRows, 1)
         workspace.toggleProjectHistory(a.path)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await waitForDiscovery(rows: 4)
         XCTAssertEqual(sidebar.numberOfRows, 4)
         workspace.stopAll()
         XCTAssertEqual(store.load()?.projects?[a.path]?.historyExpanded, true)

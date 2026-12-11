@@ -25,6 +25,11 @@ final class Session {
     }
     var hasConversationModelChoice: Bool { storedInferenceSettings != nil || hasStartedConversation }
 
+    var usesAutomaticCodexModel: Bool {
+        provider == .codex && thread == nil && InferenceSettings.savedModel(for: .codex) == nil
+            && (!hasConversationModelChoice || outbox.messages.last?.usesAutomaticCodexModel == true)
+    }
+
     func setInferenceSettings(_ settings: InferenceSettings) {
         storedInferenceSettings = settings
         recoveredInferenceSettings = true
@@ -750,14 +755,36 @@ final class Session {
         guard self.client === client, ready else { throw CodexConnection.error("Connect Codex first.") }
         let input = try Self.messageInput(prompt, attachments: attachments)
         let saved = inferenceSettings
-        let requested = InferenceSettings(model: model ?? saved.model, effort: effort ?? saved.effort, tier: tier ?? saved.tier)
+        var requested = InferenceSettings(model: model ?? saved.model, effort: effort ?? saved.effort, tier: tier ?? saved.tier)
+        // A new chat may have been queued before the runtime could advertise its models.
+        // Resolve that automatic choice once, against the same runtime that starts the thread.
+        let chooseDefault = model == nil && thread == nil && (queuedID != nil || usesAutomaticCodexModel)
+        let queuedModel = queuedID.flatMap { id in outbox.messages.first { $0.id == id }?.model }
+        if chooseDefault {
+            let available = codexModels.compactMap(ModelCatalog.identifier)
+            guard let selected = InferenceSettings.codexPreferredModels.first(where: available.contains) ?? available.first else {
+                throw CodexConnection.error("Codex returned no models for this account. Refresh the model list and try again.")
+            }
+            requested.model = selected
+            requested = requested.resolvingEffort(in: codexModels)
+            if let queuedID {
+                try outbox.resolveAutomaticCodexModel(to: selected)
+                if resendCandidate?.id == queuedID {
+                    resendCandidate = outbox.messages.first { $0.id == queuedID }
+                }
+            }
+        }
         // Steering supplies input to an existing turn and cannot change its tier.
         let settings: InferenceSettings
         if turn != nil { settings = requested }
         else { settings = try await confirmedCodexSettings(requested, using: client, refresh: true) }
-        if queuedID == nil || settings != requested {
+        let pinQueuedDefault = chooseDefault && queuedModel == saved.model && InferenceSettings.savedModel(for: .codex) != saved.model
+        if queuedID == nil || pinQueuedDefault || settings != requested {
             setInferenceSettings(settings)
-            if settings != requested { onModels?(codexModels) }
+            // The picker may have populated before discovery resolved the first queued turn.
+            if settings != requested || (chooseDefault && settings.model != saved.model) {
+                onModels?(codexModels)
+            }
         }
         if thread == nil {
             let projectID = try await CodexProjects.resolve(project, using: client)

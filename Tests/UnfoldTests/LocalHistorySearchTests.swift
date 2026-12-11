@@ -101,6 +101,30 @@ final class LocalHistorySearchTests: XCTestCase {
         let retained = try await engine.search("sapphire")
         XCTAssertEqual(retained.count, 1, "Recent refresh must not erase the disk-backed archive index")
     }
+    func testSearchFindsLatestJournalTitleWithAndWithoutACheckpoint() async throws {
+        let (base, roots) = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let id = UUID(), engine = LocalHistorySearch(roots: roots)
+        try save(roots, id: id, records: [StreamRecord(kind: "You", text: "A first message")])
+        let folder = roots.sessions.appendingPathComponent(id.uuidString)
+        let metadata = try JSONSerialization.data(withJSONObject: [
+            "id": id.uuidString, "project": "/Users/test/PodWallet", "title": "Rhodium prototype", "provider": "codex"
+        ])
+        try ConversationStore(folder: folder).append(.init(metadata: metadata))
+        try await engine.refresh()
+        let renamed = try await engine.search("Rhodium")
+        XCTAssertEqual(renamed.first?.document.title, "Rhodium prototype")
+
+        for name in ["history-v1.json", "session.json", "feed.json"] {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
+        try await engine.refresh()
+        let recovered = try await engine.search("Rhodium")
+        let match = try XCTUnwrap(recovered.first)
+        let document = await engine.load(match)
+        XCTAssertEqual(document?.records.map(\.text), ["A first message"])
+    }
+
     func testWarmSearchAcrossLargeHistoryAndJournalRefresh() async throws {
         let (base, roots) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         let id = UUID(), engine = LocalHistorySearch(roots: roots)

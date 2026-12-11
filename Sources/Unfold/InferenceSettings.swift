@@ -5,8 +5,10 @@ struct InferenceSettings: Codable, Equatable {
     var effort: String
     var tier: String
 
-    // The bundled Codex supports this fallback. Discovery prefers GPT-6.2 Astra when available.
+    // Older Codex runtimes support this fallback. New-chat defaults use advertised model IDs after discovery.
     static let preferred = InferenceSettings(model: "gpt-6-astra", effort: "high", tier: "default")
+    static let codexPreferredModels = ["gpt-6.3-astra", "gpt-6.2-astra", preferred.model]
+    private static let explicitCodexModelKey = "thoughtstream.codex.explicitModel"
     static let tiers = ["default", "fast", "ultrafast"]
     /// Verified against docs.x.ai/developers/models and `grok models` on 2026-11-26.
     /// Grok 4.7 is the flagship. Extra High is the strongest effort that model advertises.
@@ -77,7 +79,14 @@ struct InferenceSettings: Codable, Equatable {
     }
     static func savedModel(for provider: AgentProvider, in defaults: UserDefaults = .standard) -> String? {
         let key = provider == .codex ? "unfold.inference.model" : "thoughtstream.\(provider.rawValue).model"
-        return defaults.string(forKey: key)
+        let model = defaults.string(forKey: key)
+        // Earlier versions saved the automatic Astra choice globally on every send.
+        // Conversation settings are separate. Keep non-default settings and new explicit selections.
+        if provider == .codex, let model, defaults.string(forKey: explicitCodexModelKey) != model,
+           [preferred.model, "gpt-6.2-astra"].contains(model),
+           defaults.string(forKey: "unfold.inference.effort") ?? preferred.effort == preferred.effort,
+           defaults.string(forKey: "unfold.inference.tier") ?? preferred.tier == preferred.tier { return nil }
+        return model
     }
     static func load(from defaults: UserDefaults = .standard, provider: AgentProvider = .codex) -> InferenceSettings {
         if provider == .gemini {
@@ -113,7 +122,7 @@ struct InferenceSettings: Codable, Equatable {
         // Per-conversation settings are stored separately and remain unchanged.
         if saved == InferenceSettings(model: "gpt-6.1-sol", effort: "high", tier: "default"),
            !defaults.bool(forKey: "thoughtstream.codex.capabilityDefaultMigrated") {
-            preferred.save(to: defaults)
+            defaults.removeObject(forKey: "unfold.inference.model")
             defaults.set(true, forKey: "thoughtstream.codex.capabilityDefaultMigrated")
             return preferred
         }
@@ -147,12 +156,15 @@ struct InferenceSettings: Codable, Equatable {
             return
         }
         defaults.set(model, forKey: "unfold.inference.model")
+        defaults.set(model, forKey: Self.explicitCodexModelKey)
         defaults.set(effort, forKey: "unfold.inference.effort")
         defaults.set(tier, forKey: "unfold.inference.tier")
     }
     var displayName: String {
         if let name = Self.geminiModels.first(where: { $0.id == model })?.name { return name }
         if let name = Self.grokModels.first(where: { $0.id == model })?.name { return name }
+        if model == "gpt-6.3-astra" { return "GPT-6.3 Astra" }
+        if model == "gpt-6.2-astra" { return "GPT-6.2 Astra" }
         if model == "gpt-6-astra" { return "GPT-6 Astra" }
         if model == "gpt-6.1-sol" { return "GPT-6.1 Sol" }
         if LocalModel.split(model) != nil { return LocalModel.shortName(model) }

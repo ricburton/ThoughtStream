@@ -148,7 +148,7 @@ final class ModelCatalog {
                 families.insert(String(saved.dropLast(suffix.count)), at: 0)
             }
             preferred = families.flatMap { id in efforts.map { id + $0 } }
-        case .codex: preferred = ["gpt-6.2-astra", InferenceSettings.preferred.model]
+        case .codex: preferred = InferenceSettings.codexPreferredModels
         case .grok: preferred = [InferenceSettings.grokPreferredModel]
         case .claude: preferred = [InferenceSettings.claudePreferredModel]
         case .local: return saved

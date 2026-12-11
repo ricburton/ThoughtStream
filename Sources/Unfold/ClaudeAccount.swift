@@ -28,18 +28,13 @@ extension ClaudeConnection {
         return try await hasLocalSignIn(executable: executable())
     }
 
-    private static func hasLocalSignIn(executable: URL) async throws -> Bool {
-        return try await Task.detached {
-            let task = Process(), output = Pipe()
-            task.executableURL = executable; task.arguments = ["auth", "status"]
-            task.environment = environment(for: nil, inheriting: ProcessInfo.processInfo.environment)
-            task.standardOutput = output; task.standardError = FileHandle.nullDevice
-            try task.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            return value?["loggedIn"] as? Bool == true
-        }.value
+    static func hasLocalSignIn(executable: URL) async throws -> Bool {
+        let output = try await ProviderMetadataCommand().run(
+            executable: executable, arguments: ["auth", "status"],
+            environment: environment(for: nil, inheriting: ProcessInfo.processInfo.environment),
+            operation: "Claude account check")
+        let status = (try? JSONSerialization.jsonObject(with: output.data)) as? [String: Any]
+        return output.status == 0 && status?["loggedIn"] as? Bool == true
     }
 
     static func ensureLocalSignIn(executable: URL, status: (String) -> Void) async throws {

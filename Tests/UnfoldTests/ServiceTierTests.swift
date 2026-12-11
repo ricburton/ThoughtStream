@@ -75,6 +75,49 @@ final class ServiceTierTests: XCTestCase {
     }
 
     @MainActor
+    func testNewQueuedChatResolvesItsAutomaticModelWhenTheRuntimeConnects() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let script = root.appendingPathComponent("runtime")
+        try Self.runtime.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        try Data().write(to: root.appendingPathComponent("astra-catalog"))
+        let defaults = UserDefaults.standard
+        let keys = ["unfold.inference.model", "unfold.inference.effort", "unfold.inference.tier", "thoughtstream.codex.explicitModel"]
+        let previous = keys.map { defaults.object(forKey: $0) }
+        defer { for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) } }
+        defaults.set("gpt-6.2-astra", forKey: keys[0])
+        defaults.set("high", forKey: keys[1])
+        defaults.set("default", forKey: keys[2])
+        defaults.removeObject(forKey: keys[3])
+
+        let session = Session(project: root, storageRoot: root, provider: .codex)
+        let monitor = ConnectivityMonitor(usesSystemEvents: false, probe: { true })
+        defer { session.stop(); monitor.stop() }
+        XCTAssertTrue(session.usesAutomaticCodexModel)
+        var displayedModel: String?
+        session.onModels = { [weak session] _ in displayedModel = session?.inferenceSettings.model }
+        try session.enqueueChat("New chat", attachments: [], settings: session.inferenceSettings,
+                                usesAutomaticCodexModel: session.usesAutomaticCodexModel)
+        session.configureMessageQueue(connectivity: monitor) { try await session.connect(script, persistentRuntime: false) }
+        let deadline = Date().addingTimeInterval(12)
+        while session.outbox.pending != nil && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertNil(session.outbox.pending)
+        XCTAssertEqual(session.inferenceSettings.model, "gpt-6.3-astra")
+        XCTAssertEqual(displayedModel, "gpt-6.3-astra")
+        let calls = try String(contentsOf: root.appendingPathComponent("requests.jsonl")).split(separator: "\n")
+            .map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        for method in ["thread/start", "turn/start"] {
+            let request = try XCTUnwrap(calls.first { $0["method"] as? String == method })
+            XCTAssertEqual((request["params"] as? [String: Any])?["model"] as? String, "gpt-6.3-astra")
+        }
+        // An explicitly saved older model still wins for a subsequent new chat.
+        InferenceSettings(model: "gpt-6.2-astra", effort: "high", tier: "default").save(to: defaults)
+        XCTAssertFalse(Session(project: root, storageRoot: root, provider: .codex).usesAutomaticCodexModel)
+    }
+
+    @MainActor
     func testResumeDoesNotApplyUnsupportedSavedTier() async throws {
         try await exerciseRuntime(resume: true)
     }
@@ -232,6 +275,8 @@ for line in sys.stdin:
         enabled = os.path.exists(os.path.join(root, 'ultrafast')) or (os.path.exists(os.path.join(root, 'recover')) and catalog_calls >= 3) or (os.path.exists(os.path.join(root, 'disappear')) and catalog_calls == 1)
         tiers = ['fast', 'ultrafast'] if enabled else ['fast']
         result = {'data': [{'model': 'gpt-6.1-sol', 'additionalSpeedTiers': tiers}]}
+        if os.path.exists(os.path.join(root, 'astra-catalog')):
+            result['data'] += [{'model': 'gpt-6.2-astra'}, {'model': 'gpt-6.3-astra'}]
     elif method == 'project/list':
         result = {'data': [{'id': 'project', 'name': 'Project', 'roots': [{'path': root}]}]}
     elif method in ('thread/start', 'thread/resume', 'thread/read'):

@@ -61,7 +61,9 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
     private var liveFocusTimer: DispatchWorkItem?
     private var liveFocusKey: String?
     private var liveSequence = FeedLiveFocusSequence()
-    var liveFocusDuration: ((FeedHighlight) -> TimeInterval)?
+    var scheduleLiveFocus: (TimeInterval, DispatchWorkItem) -> Void = { duration, item in
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
+    }
     var focusedLiveObject: FeedHighlight? { liveFocus }
     private var liveHighlightRows = Set<Int>()
     var onViewStateChanged: ((StreamViewState) -> Void)?
@@ -879,8 +881,7 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         let task = DispatchWorkItem { [weak self] in self?.showNextLiveFocus() }
         liveFocusTimer = task
         guard let entry = liveFocus else { return }
-        let duration = liveFocusDuration?(entry) ?? (entry.freshCode ? 9 : entry.readingPause != nil ? 6 : 2)
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: task)
+        scheduleLiveFocus(entry.freshCode ? 9 : entry.readingPause != nil ? 6 : 2, task)
     }
     private func clearLiveFocus() {
         liveFocusTimer?.cancel(); liveFocusTimer = nil

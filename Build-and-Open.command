@@ -82,12 +82,12 @@ rm -rf "$thoughtstream_app_dir/Contents/Resources/ThoughtStream_ThoughtStream.bu
 ditto --norsrc --noextattr "$thoughtstream_bin_dir/ThoughtStream_ThoughtStream.bundle" "$thoughtstream_app_dir/Contents/Resources/ThoughtStream_ThoughtStream.bundle"
 # SwiftPM can leave obsolete copied resources in an incremental build directory.
 rm -rf "$thoughtstream_app_dir/Contents/Resources/ThoughtStream_ThoughtStream.bundle/Renderer"
-thoughtstream_codex_version="0.164.0"
+thoughtstream_codex_version="0.177.1"
 if [ ! -x "$thoughtstream_app_dir/Contents/Resources/codex/bin/codex" ] || \
    [ "$("$thoughtstream_app_dir/Contents/Resources/codex/bin/codex" --version 2>/dev/null || true)" != "codex-cli $thoughtstream_codex_version" ]; then
   case "$(uname -m)" in
-    arm64) thoughtstream_arch="aarch64-apple-darwin"; thoughtstream_npm_arch="arm64"; thoughtstream_integrity="pDizgOUAtq3/k3AbUFHbaU19WpYKCja+oFpNSTLKrDQj4lTUNSDuTPJip4uQVn2/1EipQdpQrGMOQBVuI1znAA==" ;;
-    x86_64) thoughtstream_arch="x86_64-apple-darwin"; thoughtstream_npm_arch="x64"; thoughtstream_integrity="lIe+udnguPGzBezkgbkj2Eaz0YqOhNXT7jja136Fj0sXfI+UKNS2icmaK14GcoRAgeVEpDTtC1ftamWBPmD1zg==" ;;
+    arm64) thoughtstream_arch="aarch64-apple-darwin"; thoughtstream_npm_arch="arm64"; thoughtstream_integrity="fkt62/+9me24/hk4qhAR/1TZa32xDOIjk9G3kG2F1ylcopsKMnvGlKELkLk3iSJL8XAkQ/M7hZYGEvQdwAbNPA==" ;;
+    x86_64) thoughtstream_arch="x86_64-apple-darwin"; thoughtstream_npm_arch="x64"; thoughtstream_integrity="xlseFadMM06qv7w1YBlbgQY0Db7IFs4s6Eec7YKldioj9XiIk09nyhBIHatBVtk3nYWKzaU16e/emtLwniwQlw==" ;;
     *) echo "Unsupported Mac architecture"; exit 1 ;;
   esac
   mkdir -p build/codex-download

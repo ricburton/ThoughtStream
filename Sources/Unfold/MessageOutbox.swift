@@ -5,10 +5,11 @@ struct QueuedChat: Codable, Identifiable {
     let id: UUID
     let text: String
     let attachments: [ChatAttachment]
-    let model: String
+    var model: String
     let effort: String
     let tier: String
     let createdAt: Date
+    var usesAutomaticCodexModel: Bool? = nil
     var expectedTurn: String? = nil
     var state: State = .queued
     var detail: String? = nil
@@ -41,7 +42,11 @@ final class MessageOutbox {
         self.url = url
         do {
             if FileManager.default.fileExists(atPath: url.path) {
-                messages = try JSONDecoder().decode([QueuedChat].self, from: Data(contentsOf: url))
+                let saved = try JSONDecoder().decode([QueuedChat].self, from: Data(contentsOf: url))
+                guard Set(saved.map(\.id)).count == saved.count else {
+                    throw CodexConnection.error("The saved message queue contains duplicate message IDs. Its file has been preserved.")
+                }
+                messages = saved
             } else { messages = [] }
             loadError = nil
         } catch { messages = []; loadError = error }
@@ -71,10 +76,11 @@ final class MessageOutbox {
         return cancelled.map(\.itemID)
     }
 
-    func enqueue(text: String, attachments: [ChatAttachment], settings: InferenceSettings, expectedTurn: String? = nil) throws -> QueuedChat {
-        if let loadError { throw loadError }
+    func enqueue(text: String, attachments: [ChatAttachment], settings: InferenceSettings, expectedTurn: String? = nil,
+                 usesAutomaticCodexModel: Bool = false) throws -> QueuedChat {
         let message = QueuedChat(id: UUID(), text: text, attachments: attachments, model: settings.model,
-                                 effort: settings.effort, tier: settings.tier, createdAt: Date(), expectedTurn: expectedTurn)
+                                 effort: settings.effort, tier: settings.tier, createdAt: Date(),
+                                 usesAutomaticCodexModel: usesAutomaticCodexModel ? true : nil, expectedTurn: expectedTurn)
         var updated = messages; updated.append(message)
         try commit(updated)
         return message
@@ -88,7 +94,18 @@ final class MessageOutbox {
         try commit(updated)
     }
 
+    /// Pin the first automatic model for retries and messages queued behind it while offline.
+    func resolveAutomaticCodexModel(to model: String) throws {
+        var updated = messages
+        for index in updated.indices where updated[index].usesAutomaticCodexModel == true {
+            updated[index].model = model
+            updated[index].usesAutomaticCodexModel = nil
+        }
+        try commit(updated)
+    }
+
     private func commit(_ updated: [QueuedChat]) throws {
+        if let loadError { throw loadError }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(updated).write(to: url, options: .atomic)
         messages = updated
@@ -116,7 +133,6 @@ final class MessageOutbox {
     /// on a dropped connection before the model produced anything. It keeps its
     /// identity, so the existing bubble shows as queued again without a copy.
     func requeue(_ message: QueuedChat, detail: String?) throws {
-        if let loadError { throw loadError }
         var retry = message
         retry.state = .queued; retry.detail = detail
         retry.expectedTurn = nil; retry.baselineItems = nil

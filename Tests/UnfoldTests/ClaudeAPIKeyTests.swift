@@ -1,4 +1,5 @@
 import XCTest
+import Darwin
 @testable import ThoughtStream
 
 final class ClaudeAPIKeyTests: XCTestCase {
@@ -14,6 +15,37 @@ final class ClaudeAPIKeyTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("rejected"))
             XCTAssertFalse(error.localizedDescription.contains("rejected-fixture"))
         }
+    }
+
+    @MainActor
+    func testCancellingStalledClaudeAccountCheckReapsTheProcess() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("claude")
+        let pidFile = root.appendingPathComponent("pid")
+        let script = """
+        #!/bin/sh
+        echo $$ > "$(dirname "$0")/pid"
+        exec /bin/sleep 10
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let check = Task { try await ClaudeConnection.hasLocalSignIn(executable: executable) }
+        defer { check.cancel() }
+        for _ in 0..<200 {
+            if (try? String(contentsOf: pidFile))?.isEmpty == false { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let pid = try XCTUnwrap(Int32(try String(contentsOf: pidFile).trimmingCharacters(in: .whitespacesAndNewlines)))
+        check.cancel()
+        do {
+            _ = try await check.value
+            XCTFail("The cancelled check should throw")
+        } catch is CancellationError {}
+        let alive = kill(pid, 0), processError = errno
+        XCTAssertEqual(alive, -1)
+        XCTAssertEqual(processError, ESRCH)
     }
 
     func testExplicitKeyUsesAnthropicAndClearsCompetingCredentials() {

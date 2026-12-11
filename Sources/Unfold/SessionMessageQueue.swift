@@ -12,11 +12,13 @@ enum QueueRetryPolicy {
 
 extension Session {
     /// Called before clearing the composer. Failure leaves its draft untouched.
-    func enqueueChat(_ text: String, attachments: [ChatAttachment], settings: InferenceSettings) throws {
+    func enqueueChat(_ text: String, attachments: [ChatAttachment], settings: InferenceSettings,
+                     usesAutomaticCodexModel: Bool = false) throws {
         _ = try Self.messageInput(text, attachments: attachments)
         // Restore the old feed before the new outbox record becomes visible.
         loadLocalHistory()
-        let message = try outbox.enqueue(text: text, attachments: attachments, settings: settings, expectedTurn: turn)
+        let message = try outbox.enqueue(text: text, attachments: attachments, settings: settings, expectedTurn: turn,
+                                         usesAutomaticCodexModel: usesAutomaticCodexModel)
         setInferenceSettings(settings)
         appendQueuedChat(message)
         onStatus?("Queued Chat")
@@ -158,7 +160,8 @@ extension Session {
                     if startsTurn { resendCandidate = message; turnHadActivity = false }
                     try? outbox.recordAttempt(message.id)
                     do {
-                        try await send(message.text, attachments: message.attachments, model: message.model,
+                        let model = message.usesAutomaticCodexModel == true ? nil : message.model
+                        try await send(message.text, attachments: message.attachments, model: model,
                                        effort: message.effort, tier: message.tier, queuedID: message.id)
                     } catch {
                         if startsTurn { resendCandidate = nil }

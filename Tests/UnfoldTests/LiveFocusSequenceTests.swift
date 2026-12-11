@@ -52,41 +52,50 @@ final class LiveFocusSequenceTests: XCTestCase {
     @MainActor
     func testObjectsAndStreamAdvanceWhileReasoningContinuesStreaming() async throws {
         let pane = StreamPane()
-        pane.liveFocusDuration = { _ in 0.8 }
+        var focusTimers: [DispatchWorkItem] = []
+        pane.scheduleLiveFocus = { _, timer in focusTimers.append(timer) }
+        func waitForUI(_ condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(10)
+            while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(condition())
+        }
         let window = NSWindow(contentViewController: pane)
         window.isReleasedWhenClosed = false
         window.setContentSize(NSSize(width: 1000, height: 700))
         window.orderFront(nil)
         defer { window.close() }
         pane.append(StreamRecord(kind: "Reasoning summary", text: String(repeating: "Plan the change carefully. ", count: 40), itemID: "reasoning"), delta: true)
-        try await Task.sleep(nanoseconds: 350_000_000)
+        try await waitForUI { pane.focusedLiveObject?.kind == "Reasoning" }
+        let reasoningTimer = try XCTUnwrap(focusTimers.first)
         XCTAssertEqual(pane.focusedLiveObject?.kind, "Reasoning")
         pane.append(StreamRecord(kind: "Code", text: (0..<35).map { "let value\($0) = \($0)" }.joined(separator: "\n"), language: "swift", itemID: "code"))
         pane.append(StreamRecord(kind: "Output", text: "Build passed.\n" + String(repeating: "Validation output\n", count: 40), itemID: "result"))
         for _ in 0..<4 {
             pane.append(StreamRecord(kind: "Reasoning summary", text: "More live reasoning. ", itemID: "reasoning"), delta: true)
-            try await Task.sleep(nanoseconds: 180_000_000)
         }
-        XCTAssertTrue(pane.focusedLiveObject?.freshCode == true, "Token arrivals must not extend the reasoning pause")
         XCTAssertTrue(pane.viewState.follows)
         XCTAssertTrue(pane.recordsSnapshot().contains { $0.text.contains("More live reasoning.") })
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let overview = try XCTUnwrap(descendants(pane.view).compactMap { $0 as? NSTableView }.first { $0.accessibilityLabel()?.hasPrefix("Overview:") == true })
+        try await waitForUI { overview.numberOfRows >= 3 }
+        XCTAssertEqual(focusTimers.count, 1, "Token arrivals must not extend the reasoning pause")
+        XCTAssertFalse(reasoningTimer.isCancelled)
+        reasoningTimer.perform()
+        XCTAssertTrue(pane.focusedLiveObject?.freshCode == true)
         XCTAssertEqual(overview.selectedRow, 1, "Objects must focus the same code as Thought Stream")
         if let image = pane.view.bitmapImageRepForCachingDisplay(in: pane.view.bounds) {
             pane.view.cacheDisplay(in: pane.view.bounds, to: image)
             try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/thoughtstream-live-sequence.png"))
         }
-        let deadline = Date().addingTimeInterval(3)
-        while pane.focusedLiveObject?.kind != "Output", Date() < deadline {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
+        let codeTimer = try XCTUnwrap(focusTimers.last)
+        XCTAssertFalse(codeTimer === reasoningTimer)
+        codeTimer.perform()
         XCTAssertEqual(pane.focusedLiveObject?.kind, "Output")
         XCTAssertEqual(overview.selectedRow, 2)
         let follow = try XCTUnwrap(descendants(pane.view).compactMap { $0 as? NSButton }.first { $0.title == "Follow live" })
         follow.performClick(nil)
         pane.append(StreamRecord(kind: "Code", text: "let manualOverrideWins = true", itemID: "later"))
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await waitForUI { overview.numberOfRows >= 4 }
         XCTAssertNil(pane.focusedLiveObject)
         XCTAssertFalse(pane.viewState.follows)
     }

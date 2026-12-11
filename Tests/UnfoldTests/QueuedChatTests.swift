@@ -58,10 +58,30 @@ final class QueuedChatTests: XCTestCase {
         try corrupt.write(to: url)
         let outbox = MessageOutbox(url: url)
         XCTAssertThrowsError(try outbox.enqueue(text: "draft", attachments: [], settings: .preferred))
+        XCTAssertThrowsError(try outbox.removeDelivered())
         XCTAssertEqual(try Data(contentsOf: url), corrupt)
         let blocked = MessageOutbox(url: URL(fileURLWithPath: "/dev/null/outbox.json"))
         XCTAssertThrowsError(try blocked.enqueue(text: "draft", attachments: [], settings: .preferred))
         XCTAssertTrue(blocked.messages.isEmpty)
+    }
+
+    @MainActor
+    func testDuplicateOutboxIdentitiesPreserveTheFileAndPreventReplay() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("outbox.json")
+        let message = QueuedChat(id: UUID(), text: "Pending", attachments: [], model: "fixture",
+                                 effort: "default", tier: "default", createdAt: Date())
+        let original = try JSONEncoder().encode([message, message])
+        try original.write(to: url)
+
+        let outbox = MessageOutbox(url: url)
+        XCTAssertNil(outbox.pending)
+        XCTAssertNil(outbox.decorate(message.records).first?.queuedMessageID)
+        XCTAssertThrowsError(try outbox.enqueue(text: "Next", attachments: [], settings: .preferred))
+        XCTAssertThrowsError(try outbox.removeDelivered())
+        XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
     @MainActor

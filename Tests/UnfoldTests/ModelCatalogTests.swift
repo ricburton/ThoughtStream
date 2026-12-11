@@ -32,6 +32,9 @@ final class ModelCatalogTests: XCTestCase {
 
     func testCodexUsesStrongestAdvertisedDefaultAndHonorsExplicitChoices() {
         let catalog = ModelCatalog(defaults: nil)
+        catalog.update([["model": "gpt-6.2-sol"], ["model": "gpt-6.2-astra"], ["model": "gpt-6.3-astra"]], for: .codex)
+        XCTAssertEqual(catalog.defaultModel(for: .codex, saved: nil), "gpt-6.3-astra")
+        XCTAssertEqual(catalog.defaultModel(for: .codex, saved: "gpt-6.2-astra"), "gpt-6.2-astra")
         catalog.update([["model": "gpt-6-astra"], ["model": "gpt-6.2-astra"]], for: .codex)
         XCTAssertEqual(catalog.defaultModel(for: .codex, saved: nil), "gpt-6.2-astra")
         XCTAssertEqual(catalog.defaultModel(for: .codex, saved: "gpt-6-astra"), "gpt-6-astra")
