@@ -23,6 +23,8 @@ final class Session {
         }
         return InferenceSettings.load(provider: provider)
     }
+    var hasConversationModelChoice: Bool { storedInferenceSettings != nil || hasStartedConversation }
+
     func setInferenceSettings(_ settings: InferenceSettings) {
         storedInferenceSettings = settings
         recoveredInferenceSettings = true
@@ -548,7 +550,6 @@ final class Session {
             connection.onSession = { [weak self] in self?.thread = $0; self?.save() }
             gemini = connection; geminiExecutable = executable
             intentionalStop = false; ready = true
-            if GeminiConnection.sessionAPIKey == nil { onModels?(ModelCatalog.geminiRecords) }
             onStatus?("Gemini ready · account access checked when sending")
             return
         }

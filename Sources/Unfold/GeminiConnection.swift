@@ -43,19 +43,31 @@ final class GeminiConnection {
         let paths = [override].compactMap { $0 } + names.flatMap { name in directories.map { $0 + "/" + name } }
         guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             if antigravity == false, sessionAPIKey != nil {
-                throw CodexConnection.error("Gemini API-key connections require Google's Gemini CLI. Install ‘gemini’, then retry your message.")
+                throw CodexConnection.error("This API-key conversation was started with the legacy Gemini CLI. Install ‘gemini’ to resume it, or use Antigravity for a new chat.")
             }
             throw CodexConnection.error(antigravity == false
                 ? "This conversation belongs to the legacy Gemini CLI. Install and sign in to ‘gemini’ to resume it, or start a new Gemini chat with Antigravity."
-                : "Install Google's Antigravity CLI, then run ‘agy’ in Terminal to sign in. Return here and retry your message.")
+                : "Install Google's Antigravity CLI, then connect Gemini in Settings → Accounts using Google sign-in or an API key.")
         }
         return URL(fileURLWithPath: path)
     }
 
-    static func arguments(model: String, mode: AccessMode, resume: String?, antigravity: Bool = false) -> [String] {
+    private static func usesAntigravity(session: String) -> Bool {
+        session.hasPrefix("agy:") || session.hasPrefix(antigravityAPISessionPrefix)
+    }
+
+    static func executable(forSession session: String?) throws -> URL {
+        try executable(antigravity: session.map { usesAntigravity(session: $0) })
+    }
+
+    static func arguments(model: String, mode: AccessMode, resume: String?, antigravity: Bool = false,
+                          modelProvider: String? = nil) -> [String] {
         if antigravity {
+            var settings = ["agentMode": "", "toolPermission": "request-review"]
+            settings["modelProvider"] = modelProvider
+            let json = String(decoding: try! JSONEncoder().encode(settings), as: UTF8.self)
             var args = ["--input-format", "stream-json", "--output-format", "stream-json", "--model", model,
-                        "--settings", "{\"agentMode\":\"\",\"toolPermission\":\"request-review\"}"]
+                        "--settings", json]
             if mode == .fullAccess { args.append("--dangerously-skip-permissions") }
             if let resume { args += ["--conversation", resume] }
             return args
@@ -74,11 +86,18 @@ final class GeminiConnection {
         }
     }
 
-    nonisolated static func subprocessEnvironment(from base: [String: String], executable: URL) -> [String: String] {
+    nonisolated static func subprocessEnvironment(from base: [String: String], executable: URL,
+                                                 googleSignIn: Bool = false) -> [String: String] {
         var env = base
         stripNestedSessionEnvironment(from: &env)
         env["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
         env["NO_COLOR"] = "1"
+        if googleSignIn {
+            for variable in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"] {
+                env.removeValue(forKey: variable)
+            }
+            if !isAntigravity(executable) { env["GEMINI_CLI_AUTH_OVERRIDE"] = "oauth-personal" }
+        }
         if !isAntigravity(executable) {
             // Gemini CLI's documented process-scoped OpenTelemetry controls.
             // Usage statistics are a separate settings.json preference; agy's
@@ -98,25 +117,28 @@ final class GeminiConnection {
         var executable = executable
         var resume = resume
         let apiKey = Self.sessionAPIKey
-        let apiRuntime: APIKeyRuntime?
-        if apiKey != nil {
-            apiRuntime = try Self.apiRuntime(resume: resume, root: apiRuntimeRoot)
-            resume = apiRuntime?.resume
-            if Self.isAntigravity(executable) { executable = try Self.executable(antigravity: false) }
-        } else {
-            guard resume?.hasPrefix(Self.apiSessionPrefix) != true else {
-                throw CodexConnection.error("This Gemini chat uses an API key. Reconnect an API key to resume it, or start a new chat with your existing sign-in.")
-            }
-            apiRuntime = nil
-        }
         if let id = resume {
-            let requiresAntigravity = id.hasPrefix("agy:")
+            guard id.hasPrefix(Self.apiSessionPrefix) == (apiKey != nil) else {
+                throw CodexConnection.error(apiKey == nil
+                    ? "This Gemini chat uses an API key. Reconnect an API key to resume it, or start a new chat with your Google sign-in."
+                    : "This Gemini chat uses your existing sign-in. Reconnect that sign-in to resume it, or start a new API-key chat.")
+            }
+            let requiresAntigravity = Self.usesAntigravity(session: id)
             if Self.isAntigravity(executable) != requiresAntigravity {
                 executable = try Self.executable(antigravity: requiresAntigravity)
             }
-            if requiresAntigravity { resume = String(id.dropFirst(4)) }
         }
         let usesAntigravity = Self.isAntigravity(executable)
+        let apiRuntime: APIKeyRuntime?
+        if apiKey != nil {
+            apiRuntime = try Self.apiRuntime(resume: resume, root: apiRuntimeRoot, antigravity: usesAntigravity)
+            resume = apiRuntime?.resume
+        } else {
+            apiRuntime = nil
+            if usesAntigravity, let id = resume { resume = String(id.dropFirst("agy:".count)) }
+        }
+        let runtimeModel = apiKey != nil ? try Self.apiModel(model, antigravity: usesAntigravity) : model
+        let googleSignIn = apiKey == nil && AccountProvider.gemini.prefersSignIn
         _ = try Session.messageInput(prompt, attachments: attachments)
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("thoughtstream-gemini-" + UUID().uuidString)
@@ -144,12 +166,15 @@ final class GeminiConnection {
         defer { if !launched { try? stdin.close(); try? stderr.close() } }
         let task = Process(), stdout = Pipe()
         task.executableURL = executable; task.currentDirectoryURL = project
-        task.arguments = Self.arguments(model: model, mode: AccessMode.selected, resume: resume, antigravity: usesAntigravity)
+        task.arguments = Self.arguments(model: runtimeModel, mode: AccessMode.selected, resume: resume,
+                                        antigravity: usesAntigravity, modelProvider: apiKey != nil ? "gemini" : googleSignIn ? "" : nil)
         if !attachments.isEmpty { task.arguments! += [usesAntigravity ? "--add-dir" : "--include-directories", directory.path] }
         let inheritedEnvironment = ProcessInfo.processInfo.environment
-        var environment = Self.subprocessEnvironment(from: inheritedEnvironment, executable: executable)
-        environment = Self.environment(for: apiKey, runtimeDirectory: apiRuntime?.directory, inheriting: environment)
-        if let apiRuntime {
+        var environment = Self.subprocessEnvironment(from: inheritedEnvironment, executable: executable, googleSignIn: googleSignIn)
+        environment = Self.environment(for: apiKey, runtimeDirectory: apiRuntime?.directory, antigravity: usesAntigravity, inheriting: environment)
+        if let apiRuntime, usesAntigravity {
+            try fm.createDirectory(at: apiRuntime.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else if let apiRuntime {
             try Self.prepareAPIKeyRuntime(apiRuntime, project: project, systemSettings: Self.systemSettingsURL(in: inheritedEnvironment))
             for name in ["GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH"] {
                 environment[name] = inheritedEnvironment[name]
@@ -242,7 +267,7 @@ final class GeminiConnection {
     private func receiveAntigravity(_ event: [String: Any]) {
         switch event["event"] as? String {
         case "init":
-            if let id = event["conversation_id"] as? String, !id.isEmpty { onSession?("agy:" + id) }
+            if let id = event["conversation_id"] as? String, !id.isEmpty { onSession?(activeAPIRuntime?.sessionID(id) ?? "agy:" + id) }
         case "step_update":
             guard let step = event["step_update"] as? [String: Any] else { return }
             if step["step_type"] as? String == "agent_response" {
@@ -269,7 +294,7 @@ final class GeminiConnection {
         case "result":
             guard let envelope = event["result"] as? [String: Any] else { return }
             result = envelope
-            if let id = envelope["conversation_id"] as? String, !id.isEmpty { onSession?("agy:" + id) }
+            if let id = envelope["conversation_id"] as? String, !id.isEmpty { onSession?(activeAPIRuntime?.sessionID(id) ?? "agy:" + id) }
             if let error = envelope["error"] as? String, !error.isEmpty { failure = error }
             // The terminal response is authoritative, including result-only replies.
             if let response = envelope["response"] as? String, !response.isEmpty { text = response }
@@ -295,9 +320,8 @@ final class GeminiConnection {
         if !success && !interrupted {
             let resultError = result?["error"] as? [String: Any]
             let detail = failure ?? resultError?["message"] as? String ?? (stderr.isEmpty ? "Gemini exited without a successful result (status \(status))." : stderr)
-            let command = antigravity ? "agy" : "gemini"
             let guidance = activeAPIKey == nil
-                ? "\nIf sign-in is required, run ‘\(command)’ in Terminal, then retry. Your model must be available to that account."
+                ? "\nIf sign-in is required, choose Sign In with Google in Settings → Accounts → Gemini, then retry with a model available to that account."
                 : "\nCheck the Gemini API key in Settings and the model's availability to that key."
             turn["error"] = ["message": detail + guidance]
         }

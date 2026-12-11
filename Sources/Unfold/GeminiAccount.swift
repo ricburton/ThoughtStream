@@ -4,6 +4,7 @@ extension GeminiConnection {
     static var sessionAPIKey: String?
     nonisolated static let apiKeyVariable = "GEMINI_API_KEY"
     nonisolated static let apiSessionPrefix = "gemini-api:"
+    nonisolated static let antigravityAPISessionPrefix = apiSessionPrefix + "agy:"
     static var apiRuntimeDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/UnfoldNative/GeminiAPI", isDirectory: true)
@@ -31,10 +32,7 @@ extension GeminiConnection {
                 throw CodexConnection.error("Gemini returned an unreadable model list.")
             }
             for model in models {
-                guard (model["supportedGenerationMethods"] as? [String])?.contains("generateContent") == true,
-                      let name = model["name"] as? String, name.hasPrefix("models/") else { continue }
-                let id = String(name.dropFirst(7))
-                guard !id.isEmpty, seen.insert(id).inserted else { continue }
+                guard let id = chatModelID(from: model), seen.insert(id).inserted else { continue }
                 records.append(["model": id, "displayName": model["displayName"] as? String ?? id])
             }
             page = (result["nextPageToken"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -45,8 +43,29 @@ extension GeminiConnection {
         return records
     }
 
+    static func chatModelID(from metadata: [String: Any]) -> String? {
+        guard let name = metadata["name"] as? String, name.hasPrefix("models/"),
+              (metadata["supportedGenerationMethods"] as? [String])?.contains("generateContent") == true else {
+            return nil
+        }
+        let id = String(name.dropFirst("models/".count))
+        guard !id.isEmpty else { return nil }
+        for key in ["inputModalities", "outputModalities"] {
+            if let modalities = metadata[key] as? [String], !modalities.isEmpty,
+               !modalities.contains(where: { $0.caseInsensitiveCompare("text") == .orderedSame }) { return nil }
+        }
+        // v1beta models.list also returns specialized resources without any
+        // modality fields. Music, speech and transcription need a media flow.
+        // Hosted agents use the Interactions API's agent parameter.
+        let components = id.split(separator: "-")
+        let speech = id.hasPrefix("gemini-") && (components.contains("tts") || components.contains("transcribe"))
+        let specialized = ["lyria-", "imagen-", "veo-", "antigravity-preview-", "deep-research-preview-",
+                           "deep-research-max-preview-"].contains(where: id.hasPrefix)
+        return speech || specialized ? nil : id
+    }
+
     /// Empty values deliberately prevent a project .env from restoring a competing route.
-    nonisolated static func environment(for apiKey: String?, runtimeDirectory: URL? = nil,
+    nonisolated static func environment(for apiKey: String?, runtimeDirectory: URL? = nil, antigravity: Bool = false,
                                         inheriting base: [String: String]) -> [String: String] {
         guard let apiKey else { return base }
         var env = base
@@ -62,31 +81,56 @@ extension GeminiConnection {
         env["DEBUG"] = ""
         env["NODE_DEBUG"] = ""
         env[apiKeyVariable] = apiKey
-        if let runtimeDirectory { env["GEMINI_CLI_HOME"] = runtimeDirectory.path }
+        if antigravity {
+            env["GOOGLE_GEMINI_BASE_URL"] = "https://generativelanguage.googleapis.com"
+            env.removeValue(forKey: "AGY_ADC_AUTH")
+            env.removeValue(forKey: "AGY_LLM_GATEWAY_URL")
+            env.removeValue(forKey: "AGY_LLM_GATEWAY_PROXY_URL")
+            // agy stores settings and conversations under ~/.gemini/antigravity-cli.
+            // Give API-key conversations their own profile without changing the user's CLI.
+            if let runtimeDirectory { env["HOME"] = runtimeDirectory.path }
+        } else {
+            env["GEMINI_CLI_AUTH_OVERRIDE"] = "gemini-api-key"
+            if let runtimeDirectory { env["GEMINI_CLI_HOME"] = runtimeDirectory.path }
+        }
         return env
+    }
+
+    /// agy otherwise accepts only its known aliases. A Gemini API model resource
+    /// sends the exact model to the fixed Google endpoint, including new releases.
+    static func apiModel(_ id: String, antigravity: Bool) throws -> String {
+        let alphanumerics = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        let allowed = alphanumerics.union(CharacterSet(charactersIn: "._-~"))
+        guard let first = id.unicodeScalars.first, alphanumerics.contains(first),
+              id.unicodeScalars.allSatisfy(allowed.contains) else {
+            throw CodexConnection.error("Enter the Gemini API model ID, such as gemini-4-neon.")
+        }
+        return antigravity ? "gemini-api://models/" + id : id
     }
 
     struct APIKeyRuntime {
         let identifier: String
         let directory: URL
         let resume: String?
-        func sessionID(_ id: String) -> String { GeminiConnection.apiSessionPrefix + identifier + ":" + id }
+        let prefix: String
+        func sessionID(_ id: String) -> String { prefix + identifier + ":" + id }
     }
 
-    static func apiRuntime(resume: String?, root: URL) throws -> APIKeyRuntime {
+    static func apiRuntime(resume: String?, root: URL, antigravity: Bool = false) throws -> APIKeyRuntime {
+        let prefix = antigravity ? antigravityAPISessionPrefix : apiSessionPrefix
         var identifier = UUID().uuidString
         var providerID: String?
         if let resume {
-            guard resume.hasPrefix(apiSessionPrefix) else {
+            guard resume.hasPrefix(prefix) else {
                 throw CodexConnection.error("This Gemini chat uses your existing sign-in. Start a new chat to use an API key, or reconnect the existing sign-in to resume it.")
             }
-            let parts = resume.dropFirst(apiSessionPrefix.count).split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            let parts = resume.dropFirst(prefix.count).split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2, UUID(uuidString: String(parts[0])) != nil, !parts[1].isEmpty else {
                 throw CodexConnection.error("This Gemini API chat has an invalid session identifier.")
             }
             identifier = String(parts[0]); providerID = String(parts[1])
         }
-        return APIKeyRuntime(identifier: identifier, directory: root.appendingPathComponent(identifier, isDirectory: true), resume: providerID)
+        return APIKeyRuntime(identifier: identifier, directory: root.appendingPathComponent(identifier, isDirectory: true), resume: providerID, prefix: prefix)
     }
 
     static func systemSettingsURL(in environment: [String: String]) -> URL {

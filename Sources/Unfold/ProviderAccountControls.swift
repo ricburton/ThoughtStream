@@ -49,7 +49,10 @@ final class ProviderAccountControls: NSObject {
     }
 
     @objc private func openDashboard() { NSWorkspace.shared.open(provider.dashboard) }
-    @objc private func useLocal() { begin(key: nil) }
+    @objc private func useLocal() {
+        if let task { task.cancel() }
+        else { begin(key: nil) }
+    }
     @objc private func useAPIKey() {
         let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { keyField.window?.makeFirstResponder(keyField); return }
@@ -61,13 +64,15 @@ final class ProviderAccountControls: NSObject {
 
     private func begin(key: String?) {
         guard task == nil else { return }
-        connectLocal.isEnabled = false
+        connectLocal.isEnabled = key == nil
+        if key == nil { connectLocal.title = "Cancel Sign-in" }
         connectKey.isEnabled = false
         keyField.isEnabled = false
         status.stringValue = "Connecting…"
         task = Task {
             defer {
                 task = nil
+                connectLocal.title = provider.localActionTitle
                 connectLocal.isEnabled = true
                 connectKey.isEnabled = true
                 keyField.isEnabled = true

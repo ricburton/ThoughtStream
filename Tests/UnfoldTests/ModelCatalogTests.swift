@@ -4,6 +4,44 @@ import XCTest
 
 @MainActor
 final class ModelCatalogTests: XCTestCase {
+    func testGeminiDiscoveryKeepsRuntimeCatalogsSeparateAndAPIKeysSessionScoped() throws {
+        let suite = "GeminiCatalogSources-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let catalog = ModelCatalog(defaults: defaults)
+        try catalog.add(id: "custom-google", name: "My model", for: .gemini)
+        catalog.update([["model": "gemini-4-neon-high"], ["model": "gemini-4-neon-xhigh"]], for: .gemini)
+        XCTAssertEqual(catalog.defaultModel(for: .gemini, saved: nil), "gemini-4-neon-xhigh")
+        XCTAssertEqual(catalog.defaultModel(for: .gemini, saved: "gemini-4-neon-high"), "gemini-4-neon-high")
+        XCTAssertEqual(catalog.defaultModel(for: .gemini, saved: "gemini-4-neon"), "gemini-4-neon-xhigh")
+        catalog.selectGeminiSource(.legacyGoogle)
+        catalog.update([["model": "legacy-only"]], for: .gemini)
+        catalog.selectGeminiSource(.apiKey)
+        catalog.update([["model": "api-only"]], for: .gemini)
+        XCTAssertEqual(catalog.defaultModel(for: .gemini, saved: "gemini-4-neon-high"), "api-only")
+        XCTAssertEqual(catalog.defaultModel(for: .gemini, saved: "custom-google"), "custom-google")
+        let reopened = ModelCatalog(defaults: defaults)
+        XCTAssertEqual(reopened.models(for: .gemini).compactMap(ModelCatalog.identifier),
+                       ["gemini-4-neon-high", "gemini-4-neon-xhigh", "custom-google"])
+        reopened.selectGeminiSource(.legacyGoogle)
+        XCTAssertEqual(reopened.models(for: .gemini).compactMap(ModelCatalog.identifier), ["legacy-only", "custom-google"])
+        reopened.selectGeminiSource(.apiKey)
+        XCTAssertTrue(reopened.needsRefresh(for: .gemini))
+        XCTAssertFalse(reopened.models(for: .gemini).contains { ModelCatalog.identifier($0) == "api-only" })
+    }
+
+    func testCodexUsesStrongestAdvertisedDefaultAndHonorsExplicitChoices() {
+        let catalog = ModelCatalog(defaults: nil)
+        catalog.update([["model": "gpt-6-astra"], ["model": "gpt-6.2-astra"]], for: .codex)
+        XCTAssertEqual(catalog.defaultModel(for: .codex, saved: nil), "gpt-6.2-astra")
+        XCTAssertEqual(catalog.defaultModel(for: .codex, saved: "gpt-6-astra"), "gpt-6-astra")
+        catalog.update([["model": "gpt-6-astra"]], for: .codex)
+        XCTAssertEqual(catalog.defaultModel(for: .codex, saved: nil), "gpt-6-astra")
+        catalog.update([["model": "gpt-6.2-astra"], ["model": "gpt-6.3-astra"]], for: .codex)
+        XCTAssertEqual(catalog.defaultModel(for: .codex, saved: nil), "gpt-6.3-astra")
+        XCTAssertEqual(catalog.defaultModel(for: .codex, saved: "gpt-6.2-astra"), "gpt-6.2-astra")
+    }
+
     func testAccountChangeDropsOldAvailabilityButKeepsCustomModelsAndOtherProviders() throws {
         let suite = "ModelCatalogAccountTests-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

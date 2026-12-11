@@ -22,7 +22,7 @@ final class GrokConnection {
     private var tools: [String: [String: Any]] = [:]
     private var activeAPIKey: String?
     private var activeAPIRuntime: APIKeyRuntime?
-    private var preparation: GrokConfigurationInspection?
+    private var preparation: ProviderMetadataCommand?
     private let apiRuntimeRoot: URL
 
     init(apiRuntimeRoot: URL? = nil) {
@@ -40,7 +40,7 @@ final class GrokConnection {
         let override = UserDefaults.standard.string(forKey: "grokPath")
         let paths = [override].compactMap { $0 } + directories.map { $0 + "/grok" }
         guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            throw CodexConnection.error("Install the Grok CLI, then connect an API key in Settings or run ‘grok login’ in Terminal. Return here and retry your message.")
+            throw CodexConnection.error("Install Grok CLI, then open Settings → Accounts → Grok to sign in or connect an xAI API key.")
         }
         return URL(fileURLWithPath: path)
     }
@@ -62,16 +62,20 @@ final class GrokConnection {
         return args
     }
 
-    nonisolated static func subprocessEnvironment(from base: [String: String], executable: URL) -> [String: String] {
+    // The official CLI toggles product metrics, traces, external OTLP and feedback independently.
+    nonisolated static let telemetryVariables = ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD",
+                                                 "GROK_TELEMETRY_MIXPANEL_ENABLED", "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"]
+
+    nonisolated static func subprocessEnvironment(from base: [String: String], executable: URL,
+                                                 signIn: Bool = false) -> [String: String] {
         var environment = base
+        if signIn {
+            environment.removeValue(forKey: apiKeyVariable)
+            environment.removeValue(forKey: "GROK_CODE_XAI_API_KEY")
+        }
         environment["PATH"] = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", environment["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
         environment["NO_COLOR"] = "1"
-        // Product metrics, session trace uploads, and external OTLP are
-        // independently configurable in the official Grok CLI.
-        for key in ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD",
-                    "GROK_TELEMETRY_MIXPANEL_ENABLED", "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"] {
-            environment[key] = "0"
-        }
+        for variable in telemetryVariables { environment[variable] = "0" }
         return environment
     }
 
@@ -110,23 +114,12 @@ final class GrokConnection {
 
     static func listModels(executable: URL) async throws -> [[String: Any]] {
         if let key = sessionAPIKey { return try await models(apiKey: key) }
-        let listing = try await Task.detached {
-            let task = Process()
-            task.executableURL = executable
-            task.arguments = ["models"]
-            task.environment = subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable)
-            let output = Pipe(), errors = Pipe()
-            task.standardOutput = output
-            task.standardError = errors
-            try task.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            guard task.terminationStatus == 0 else {
-                throw NSError(domain: "ThoughtStream", code: 1, userInfo: [NSLocalizedDescriptionKey: "‘grok models’ failed. Your saved Grok models are still available."])
-            }
-            return String(decoding: data, as: UTF8.self)
-        }.value
-        let records = parseModels(listing)
+        let environment = subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable,
+                                                signIn: AccountProvider.grok.prefersSignIn)
+        let output = try await ProviderMetadataCommand(timeout: 30).run(executable: executable, arguments: ["models"],
+            environment: environment, operation: "Grok model lookup")
+        guard output.status == 0 else { throw CodexConnection.error("Grok could not list models. Check your account in Settings and try again.") }
+        let records = parseModels(String(decoding: output.data, as: UTF8.self))
         guard !records.isEmpty else { throw CodexConnection.error("Grok returned no models. Your saved models are still available.") }
         return records
     }
@@ -177,11 +170,12 @@ final class GrokConnection {
         task.currentDirectoryURL = project
         task.arguments = Self.arguments(model: model, effort: effort, mode: AccessMode.selected, resume: resume,
                                         promptJSON: encoded, attachmentDirectory: attachmentDirectory)
-        var env = Self.subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable)
+        var env = Self.subprocessEnvironment(from: ProcessInfo.processInfo.environment, executable: executable,
+                                             signIn: apiKey == nil && AccountProvider.grok.prefersSignIn)
         env = Self.environment(for: apiKey, runtimeDirectory: apiRuntime?.directory, inheriting: env)
         if let apiRuntime {
             try Self.prepareAPIKeyRuntime(apiRuntime, model: model)
-            let inspection = GrokConfigurationInspection()
+            let inspection = ProviderMetadataCommand()
             preparation = inspection
             defer { if preparation === inspection { preparation = nil } }
             try await Self.validateAPIKeyConfiguration(executable: executable, project: project, runtime: apiRuntime,
@@ -318,7 +312,7 @@ final class GrokConnection {
             let reason = stopReason.map { "Grok stopped (\($0))." }
             let detail = failure ?? reason ?? (stderr.isEmpty ? "Grok exited without a successful result (status \(status))." : stderr)
             let guidance = activeAPIKey == nil
-                ? "\nIf sign-in is required, run ‘grok login’ in Terminal, then retry. Your model must be available to that account."
+                ? "\nSign in under Settings → Accounts → Grok and check that your account can use this model."
                 : "\nCheck the Grok API key in Settings and the model's availability to that key."
             turn["error"] = ["message": detail + guidance]
         }

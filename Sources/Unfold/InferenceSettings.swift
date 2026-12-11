@@ -8,7 +8,6 @@ struct InferenceSettings: Codable, Equatable {
     // Verified against Codex 0.177.1 model/list and official model docs on 2026-12-11.
     static let preferred = InferenceSettings(model: "gpt-6.3-astra", effort: "high", tier: "default")
     static let tiers = ["default", "fast", "ultrafast"]
-    // https://aistudio.google.com/docs/models — verified 2026-11-21.
     /// Verified against docs.x.ai/developers/models and `grok models` on 2026-11-26.
     /// Grok 4.7 is the flagship. Extra High is the strongest effort that model advertises.
     static let grokPreferredModel = "grok-4.7"
@@ -75,6 +74,10 @@ struct InferenceSettings: Codable, Equatable {
         if let supported = modelRecord(for: model, in: catalog)?["supportsFastMode"] as? Bool { return supported }
         let name = model.lowercased().components(separatedBy: "[")[0]
         return name == "opus" || name.range(of: #"^(?:claude-)?opus-(?:4[.-]8|5(?:[.-]5)?)(?:-\d{8})?$"#, options: .regularExpression) != nil
+    }
+    static func savedModel(for provider: AgentProvider, in defaults: UserDefaults = .standard) -> String? {
+        let key = provider == .codex ? "unfold.inference.model" : "thoughtstream.\(provider.rawValue).model"
+        return defaults.string(forKey: key)
     }
     static func load(from defaults: UserDefaults = .standard, provider: AgentProvider = .codex) -> InferenceSettings {
         if provider == .gemini {

@@ -103,7 +103,14 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     }
     private var currentProvider: AgentProvider { inferenceSession?.provider ?? AgentProvider.selected }
     private var currentInferenceSettings: InferenceSettings {
-        inferenceSession?.inferenceSettings ?? InferenceSettings.load(provider: currentProvider)
+        let provider = currentProvider
+        var settings = inferenceSession?.inferenceSettings ?? InferenceSettings.load(provider: provider)
+        guard inferenceSession?.hasConversationModelChoice != true,
+              let preferred = modelCatalog.defaultModel(for: provider, saved: InferenceSettings.savedModel(for: provider)) else {
+            return settings
+        }
+        settings.model = preferred
+        return settings.resolvingEffort(in: modelCatalog.models(for: provider))
     }
     private let model = ThemedPopUpButton()
     private let effort = ThemedPopUpButton()
@@ -1428,6 +1435,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
     private func refreshProviderControls() {
         let provider = currentProvider
         providerPicker.selectItem(at: AgentProvider.allCases.firstIndex(of: provider) ?? 0)
+        if provider == .gemini { selectGeminiCatalog() }
         populateModelList(modelCatalog.models(for: provider))
         access.title = provider.accessLabel
         refreshModelsIfNeeded()
@@ -1447,6 +1455,20 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         remove.toolTip = "Hide this project and its chats. Nothing is deleted; open the folder again to bring it back."
         menu.addItem(remove)
     }
+    private func cancelModelRefresh(for provider: AgentProvider) {
+        modelRefreshTokens.removeValue(forKey: provider)
+        modelRefreshTasks.removeValue(forKey: provider)?.cancel()
+        modelRefreshAttempts.removeValue(forKey: provider)
+    }
+
+    private func selectGeminiCatalog() {
+        let executable = try? GeminiConnection.executable(forSession: inferenceSession?.thread)
+        let source = GeminiCatalogSource.current(executable: executable)
+        guard source != modelCatalog.geminiSource else { return }
+        cancelModelRefresh(for: .gemini)
+        modelCatalog.selectGeminiSource(source)
+    }
+
     private func refreshModelsIfNeeded(force: Bool = false) {
         let provider = currentProvider
         // Local runtimes start and stop at will, and asking them is nearly free.
@@ -1461,6 +1483,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         modelRefreshAttempts[provider] = Date()
         let token = UUID()
         modelRefreshTokens[provider] = token
+        let geminiThread = inferenceSession?.provider == .gemini ? inferenceSession?.thread : nil
         modelRefreshTasks[provider] = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -1483,24 +1506,14 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
                     }
                     return
                 }
-                if provider == .gemini {
-                    let list: [[String: Any]]
-                    if let key = GeminiConnection.sessionAPIKey { list = try await GeminiConnection.models(apiKey: key) }
-                    else { list = ModelCatalog.geminiRecords }
-                    try Task.checkCancellation()
-                    guard !self.stopped, self.modelRefreshTokens[provider] == token else { return }
-                    self.modelCatalog.update(list, for: .gemini)
-                    return
+                let executable: URL
+                switch provider {
+                case .gemini: executable = try GeminiConnection.executable(forSession: geminiThread)
+                case .grok: executable = try GrokConnection.executable()
+                case .claude: executable = try ClaudeConnection.executable()
+                case .codex: executable = try CodexExecutable.resolve(allowPrompt: false)
+                case .local: return
                 }
-                if provider == .grok {
-                    let executable = try GrokConnection.executable()
-                    let list = try await GrokConnection.listModels(executable: executable)
-                    try Task.checkCancellation()
-                    guard !self.stopped, self.modelRefreshTokens[provider] == token else { return }
-                    self.modelCatalog.update(list, for: .grok)
-                    return
-                }
-                let executable = try provider == .claude ? ClaudeConnection.executable() : CodexExecutable.resolve(allowPrompt: false)
                 let list = try await ProviderModelDiscovery.models(for: provider, executable: executable)
                 try Task.checkCancellation()
                 guard !self.stopped, self.modelRefreshTokens[provider] == token else { return }
@@ -1526,7 +1539,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         alert.informativeText = "Enter the model ID supplied by your provider. It will be saved in this provider’s model list."
         alert.addButton(withTitle: "Add Model"); alert.addButton(withTitle: "Cancel")
         let id = NSTextField(), name = NSTextField()
-        id.placeholderString = provider == .claude ? "claude-fable-5-2" : provider == .gemini ? "gemini-4-carbon" : provider == .grok ? "grok-4.7" : provider == .local ? "ollama|llama3.2" : "Model ID"
+        id.placeholderString = provider == .claude ? "claude-fable-5-2" : provider == .gemini ? InferenceSettings.geminiPreferredModel : provider == .grok ? "grok-4.7" : provider == .local ? "ollama|llama3.2" : "Model ID"
         id.setAccessibilityLabel("Model ID"); name.setAccessibilityLabel("Display name (optional)")
         let fields = NSStackView(views: [NSTextField(labelWithString: "Model ID"), id, NSTextField(labelWithString: "Display name (optional)"), name])
         fields.orientation = .vertical; fields.alignment = .leading; fields.spacing = 8
@@ -1695,13 +1708,15 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         settingsController?.showWindow(sender)
     }
     private func connectAccount(_ provider: AccountProvider, apiKey: String?, status: (String) -> Void) async throws -> String {
-        let executable = try provider.executable(forAPIKey: apiKey)
+        let executable = try provider.executable()
         let result = try await provider.connect(apiKey: apiKey, executable: executable,
                                                 sessions: { self.sessions }, configureQueue: configureQueue, status: status)
-        modelRefreshTokens.removeValue(forKey: provider.agent)
-        modelRefreshTasks.removeValue(forKey: provider.agent)?.cancel()
-        modelRefreshAttempts.removeValue(forKey: provider.agent)
+        cancelModelRefresh(for: provider.agent)
         modelCatalog.invalidateAvailability(for: provider.agent)
+        if provider == .gemini {
+            modelCatalog.selectGeminiSource(.current(executable: executable))
+            modelCatalog.invalidateAvailability(for: .gemini)
+        }
         selectProvider(provider.agent)
         // API-key and CLI sign-in sessions have separate conversation stores.
         // Preserve the old chat and offer a new one when changing that route.
@@ -1735,7 +1750,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             // A local model needs no executable, sign-in or Internet.
             if session.provider == .local { try await session.connectLocal(); return }
             if session.provider == .gemini {
-                try await session.connect(GeminiConnection.executable(antigravity: GeminiConnection.sessionAPIKey == nil ? nil : false))
+                try await session.connect(GeminiConnection.executable(forSession: session.thread))
                 return
             }
             if session.provider == .grok {
