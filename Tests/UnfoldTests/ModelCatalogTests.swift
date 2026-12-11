@@ -18,7 +18,8 @@ final class ModelCatalogTests: XCTestCase {
         XCTAssertFalse(restored.models(for: .gemini).contains { $0["model"] as? String == "old-account-only" })
         XCTAssertTrue(restored.models(for: .gemini).contains { $0["model"] as? String == "my-private-model" })
         XCTAssertTrue(restored.models(for: .grok).contains { $0["model"] as? String == "grok-account-model" })
-        XCTAssertFalse(restored.needsRefresh(for: .grok))
+        XCTAssertFalse(catalog.needsRefresh(for: .grok))
+        XCTAssertTrue(restored.needsRefresh(for: .grok), "Relaunch must check even a recently cached catalog")
     }
 
     func testDiscoveryAndCustomModelsSurviveRelaunchAndStayProviderScoped() throws {
@@ -38,7 +39,8 @@ final class ModelCatalogTests: XCTestCase {
         XCTAssertTrue(claude.contains { $0["model"] as? String == "claude-discovered-10" })
         XCTAssertFalse(claude.contains { $0["model"] as? String == "custom-codex" })
         XCTAssertTrue(restored.models(for: .codex).contains { $0["model"] as? String == "custom-codex" })
-        XCTAssertFalse(restored.needsRefresh(for: .claude))
+        XCTAssertFalse(catalog.needsRefresh(for: .claude))
+        XCTAssertTrue(restored.needsRefresh(for: .claude))
         XCTAssertTrue(restored.needsRefresh(for: .claude, now: Date().addingTimeInterval(7 * 60 * 60)))
         XCTAssertTrue(restored.needsRefresh(for: .codex))
     }
@@ -58,6 +60,46 @@ final class ModelCatalogTests: XCTestCase {
         XCTAssertEqual(fable.first?["displayName"] as? String, "My Fable")
         XCTAssertEqual((fable.first?["supportedReasoningEfforts"] as? [[String: String]])?.first?["reasoningEffort"], "xhigh")
         XCTAssertTrue(entries.contains { $0["model"] as? String == "next-release" })
+    }
+
+    func testAutomaticRefreshFindsNewModelsWithinFifteenMinutes() {
+        let catalog = ModelCatalog(defaults: nil)
+        let before = Date()
+        catalog.update([["model": "gpt-6.3-astra"]], for: .codex)
+        let after = Date()
+        XCTAssertFalse(catalog.needsRefresh(for: .codex, now: before.addingTimeInterval(14 * 60)))
+        XCTAssertTrue(catalog.needsRefresh(for: .codex, now: after.addingTimeInterval(15 * 60)))
+        catalog.update([], for: .codex)
+        XCTAssertTrue(catalog.needsRefresh(for: .codex, now: after.addingTimeInterval(15 * 60)),
+                      "An empty response must not postpone retrying discovery")
+    }
+
+    func testAstra63AppearsWithOlderCachedModelsAndKeepsLiveCapabilities() throws {
+        let catalog = ModelCatalog(defaults: nil)
+        catalog.update([["model": "gpt-6-astra"]], for: .codex)
+        XCTAssertTrue(catalog.models(for: .codex).contains { $0["model"] as? String == "gpt-6.3-astra" })
+        try catalog.add(id: "gpt-6.3-astra", name: "My Astra", for: .codex)
+        catalog.update([["model": "gpt-6.3-astra", "additionalSpeedTiers": ["fast"]]], for: .codex)
+        let entries = catalog.models(for: .codex).filter { $0["model"] as? String == "gpt-6.3-astra" }
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?["displayName"] as? String, "My Astra")
+        XCTAssertEqual(entries.first?["additionalSpeedTiers"] as? [String], ["fast"])
+    }
+
+    func testAstra63CatalogRefreshPreservesExistingConversationAcrossRestore() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = Session(project: root, storageRoot: root)
+        let old = InferenceSettings(model: "gpt-6-astra", effort: "max", tier: "fast")
+        session.setInferenceSettings(old)
+        let workspace = WorkspaceWindow(restoredSessions: [session],
+                                        stateStore: WorkspaceStateStore(url: root.appendingPathComponent("workspace.json")),
+                                        modelCatalog: ModelCatalog(defaults: nil))
+        defer { workspace.stopAll(); workspace.window?.close() }
+        session.onModels?([["model": "gpt-6.3-astra", "displayName": "GPT-6.3 Astra"]])
+        XCTAssertEqual(workspace.chosenSettings, old)
+        let restored = Session(project: root, id: session.id, storageRoot: root)
+        XCTAssertEqual(restored.inferenceSettings, old)
     }
 
     func testPickerAddsAndKeepsCustomModelAcrossCatalogUpdatesAndReopening() throws {

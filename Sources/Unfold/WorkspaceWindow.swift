@@ -223,6 +223,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
             MainActor.assumeIsolated {
                 guard let self, !self.stopped else { return }
                 SessionHistoryCache.trim(self.sessions)
+                self.refreshModelsIfNeeded()
             }
         }
         refreshNavigation()
@@ -1432,7 +1433,7 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         refreshModelsIfNeeded()
     }
     func menuWillOpen(_ menu: NSMenu) {
-        if menu === model.menu { refreshModelsIfNeeded() }
+        if menu === model.menu { refreshModelsIfNeeded(force: true) }
     }
     /// The Projects list offers its menu on project rows only.
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -1446,10 +1447,10 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         remove.toolTip = "Hide this project and its chats. Nothing is deleted; open the folder again to bring it back."
         menu.addItem(remove)
     }
-    private func refreshModelsIfNeeded() {
+    private func refreshModelsIfNeeded(force: Bool = false) {
         let provider = currentProvider
         // Local runtimes start and stop at will, and asking them is nearly free.
-        let stale = provider == .local ? true : modelCatalog.needsRefresh(for: provider)
+        let stale = force || provider == .local || modelCatalog.needsRefresh(for: provider)
         guard automaticallyDiscoverModels, stale,
               Date().timeIntervalSince(modelRefreshAttempts[provider] ?? .distantPast) > (provider == .local ? 4 : 60) else { return }
         refreshModels(for: provider, showError: false)
@@ -2132,7 +2133,10 @@ final class WorkspaceWindow: NSWindowController, NSTableViewDataSource, NSTableV
         if layoutController != nil { paneCanvas.fit() }
         rememberNormalFrame(); updateSplitAvailability(); scheduleStateSave()
     }
-    func windowDidBecomeKey(_ notification: Notification) { refreshPaneFocus() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        refreshPaneFocus()
+        refreshModelsIfNeeded()
+    }
     func windowDidResignKey(_ notification: Notification) { refreshPaneFocus() }
     func windowDidMove(_ notification: Notification) { rememberNormalFrame(); scheduleStateSave() }
     func windowWillEnterFullScreen(_ notification: Notification) { rememberNormalFrame() }

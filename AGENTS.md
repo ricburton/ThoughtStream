@@ -21,6 +21,13 @@ newer flagships that the runtime does not yet expose rather than claiming access
 Keep explicit conversation choices and historical test fixtures intact. This
 policy does not authorize app restarts or automatic model downloads.
 
+Before each requested app update or release, repeat the official provider and
+runtime model checks; do not carry forward an older availability conclusion.
+Check the bundled Codex runtime as well as the standalone CLI, and update its
+pinned version and verified package checksums when newer model support needs it.
+Keep automatic catalog checks at launch, on model-picker use, and while the app
+is open. Catalog refreshes must preserve explicit conversation model choices.
+
 # MacStadium development handoff
 
 This working tree syncs bidirectionally to

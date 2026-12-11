@@ -32,10 +32,12 @@ indirect enum PaneLayout: Codable, Equatable {
     static let visibleColumnsBeforeScrolling = 5
     static let visibleRowsBeforeScrolling = 5
 
-    /// Fit five columns in the current pane viewport, including dividers and insets.
+    static let rebalancedColumnCount = 4
+
+    /// Fit four columns in the current pane viewport, including dividers and insets.
     static func rebalancedColumnWidth(viewport: NSSize, paneInset: CGFloat = 0) -> CGFloat {
         guard viewport.width.isFinite, viewport.width > 0 else { return 0 }
-        let columns = CGFloat(visibleColumnsBeforeScrolling)
+        let columns = CGFloat(rebalancedColumnCount)
         return max(0, (viewport.width - (columns - 1)) / columns - 2 * paneInset)
     }
 

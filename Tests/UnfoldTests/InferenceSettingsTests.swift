@@ -8,10 +8,32 @@ final class InferenceSettingsTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: name) }
         let settings = InferenceSettings.load(from: defaults)
         XCTAssertEqual(settings, .preferred)
-        XCTAssertEqual(settings.threadParameters["model"] as? String, "gpt-6-astra")
+        XCTAssertEqual(settings.threadParameters["model"] as? String, "gpt-6.3-astra")
         XCTAssertEqual(settings.threadParameters["serviceTier"] as? String, "default")
         XCTAssertEqual((settings.threadParameters["config"] as? [String: String])?["model_reasoning_effort"], "high")
-        XCTAssertEqual(settings.turnParameters as? [String: String], ["model": "gpt-6-astra", "effort": "high", "serviceTier": "default"])
+        XCTAssertEqual(settings.turnParameters as? [String: String], ["model": "gpt-6.3-astra", "effort": "high", "serviceTier": "default"])
+    }
+    func testAstraDefaultUpgradesOnceWithoutOverwritingLaterOrCustomizedChoices() throws {
+        let name = "Astra63SettingsTest-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let old = InferenceSettings(model: "gpt-6-astra", effort: "high", tier: "default")
+        old.save(to: defaults)
+        XCTAssertEqual(InferenceSettings.load(from: defaults), .preferred)
+        old.save(to: defaults)
+        XCTAssertEqual(InferenceSettings.load(from: defaults), old)
+
+        defaults.removePersistentDomain(forName: name)
+        let custom = InferenceSettings(model: "gpt-6-astra", effort: "max", tier: "fast")
+        custom.save(to: defaults)
+        XCTAssertEqual(InferenceSettings.load(from: defaults), custom)
+    }
+
+    func testAstra63UsesAdvertisedFastButNotUltrafast() {
+        let catalog: [[String: Any]] = [["model": "gpt-6.3-astra", "additionalSpeedTiers": ["fast"]]]
+        XCTAssertEqual(InferenceSettings.codexTiers(for: "gpt-6.3-astra", in: catalog), ["default", "fast"])
+        XCTAssertEqual(InferenceSettings.codexTiers(for: "gpt-6.3-astra", in: []), ["default"])
+        XCTAssertEqual(InferenceSettings.preferred.displayName, "GPT-6.3 Astra")
     }
     func testPreviousDefaultUpgradesOnceAndLaterManualChoiceIsRemembered() throws {
         let name = "UnfoldSettingsTest-\(UUID())"

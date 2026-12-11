@@ -60,7 +60,7 @@ final class PaneExpansionTests: XCTestCase {
         defer { InterfaceStyle.current = originalStyle }
         for style in [InterfaceStyle.standard, .roundedPanes] {
             InterfaceStyle.current = style
-            let ids = (0..<5).map { _ in UUID() }
+            let ids = (0..<4).map { _ in UUID() }
             try withCanvas(PaneLayout.arranged(ids, as: .columns)!, ids: ids,
                            size: NSSize(width: 800, height: 900)) { canvas, controller, window in
                 canvas.shrinkColumnsToMinimum()

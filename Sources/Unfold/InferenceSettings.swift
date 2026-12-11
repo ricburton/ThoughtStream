@@ -5,9 +5,8 @@ struct InferenceSettings: Codable, Equatable {
     var effort: String
     var tier: String
 
-    // Verified against the installed Codex model/list on 2026-11-23.
-    // GPT-6.2 Astra is the public flagship but is not exposed by this runtime yet.
-    static let preferred = InferenceSettings(model: "gpt-6-astra", effort: "high", tier: "default")
+    // Verified against Codex 0.177.1 model/list and official model docs on 2026-12-11.
+    static let preferred = InferenceSettings(model: "gpt-6.3-astra", effort: "high", tier: "default")
     static let tiers = ["default", "fast", "ultrafast"]
     // https://aistudio.google.com/docs/models — verified 2026-11-21.
     /// Verified against docs.x.ai/developers/models and `grok models` on 2026-11-26.
@@ -107,6 +106,16 @@ struct InferenceSettings: Codable, Equatable {
             model: defaults.string(forKey: "unfold.inference.model") ?? preferred.model,
             effort: defaults.string(forKey: "unfold.inference.effort") ?? preferred.effort,
             tier: defaults.string(forKey: "unfold.inference.tier") ?? preferred.tier)
+        // Upgrade the former new-chat default once. Existing conversations have
+        // their own settings, and a later manual choice of the old model sticks.
+        let astra63Migration = "thoughtstream.codex.astra63DefaultMigrated"
+        if !defaults.bool(forKey: astra63Migration) {
+            defaults.set(true, forKey: astra63Migration)
+            if saved == InferenceSettings(model: "gpt-6-astra", effort: "high", tier: "default") {
+                preferred.save(to: defaults)
+                return preferred
+            }
+        }
         // Move the previous new-chat default to the capability-first default.
         // Per-conversation settings are stored separately and remain unchanged.
         if saved == InferenceSettings(model: "gpt-6.1-sol", effort: "high", tier: "default"),
@@ -151,6 +160,7 @@ struct InferenceSettings: Codable, Equatable {
     var displayName: String {
         if let name = Self.geminiModels.first(where: { $0.id == model })?.name { return name }
         if let name = Self.grokModels.first(where: { $0.id == model })?.name { return name }
+        if model == "gpt-6.3-astra" { return "GPT-6.3 Astra" }
         if model == "gpt-6-astra" { return "GPT-6 Astra" }
         if model == "gpt-6.1-sol" { return "GPT-6.1 Sol" }
         if LocalModel.split(model) != nil { return LocalModel.shortName(model) }

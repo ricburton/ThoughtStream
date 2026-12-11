@@ -8,6 +8,8 @@ final class ModelCatalog {
     private var discovered: [AgentProvider: [[String: Any]]] = [:]
     private var custom: [AgentProvider: [[String: Any]]] = [:]
     private var refreshed: [AgentProvider: Date] = [:]
+    private var checkedThisLaunch = Set<AgentProvider>()
+    static let refreshInterval: TimeInterval = 15 * 60
 
     init(defaults: UserDefaults? = .standard) {
         self.defaults = defaults
@@ -30,7 +32,9 @@ final class ModelCatalog {
         case .local: fallback = []
         }
         // Keep the new release available with an older CLI's cached list, too.
-        let seed: [[String: Any]] = provider == .claude
+        let seed: [[String: Any]] = provider == .codex
+            ? [["model": InferenceSettings.preferred.model, "displayName": InferenceSettings.preferred.displayName]]
+            : provider == .claude
             ? [["model": InferenceSettings.claudePreferredModel, "displayName": "Fable 5.2"]]
             : provider == .gemini ? Self.geminiRecords
             : provider == .grok ? [["model": InferenceSettings.grokPreferredModel, "displayName": "Grok 4.7",
@@ -60,6 +64,7 @@ final class ModelCatalog {
         // really can have no models, or stop; don't offer ones that are gone.
         guard !valid.isEmpty || provider == .local, let data = try? JSONSerialization.data(withJSONObject: valid) else { return }
         discovered[provider] = valid; refreshed[provider] = Date()
+        checkedThisLaunch.insert(provider)
         defaults?.set(data, forKey: Self.key(provider, "discovered"))
         defaults?.set(refreshed[provider], forKey: Self.key(provider, "refreshed"))
     }
@@ -81,8 +86,8 @@ final class ModelCatalog {
     }
 
     func needsRefresh(for provider: AgentProvider, now: Date = Date()) -> Bool {
-        guard let date = refreshed[provider] else { return true }
-        return now.timeIntervalSince(date) >= 6 * 60 * 60
+        guard checkedThisLaunch.contains(provider), let date = refreshed[provider] else { return true }
+        return now.timeIntervalSince(date) >= Self.refreshInterval
     }
 
     /// Account-scoped availability must not survive a credential change. User
@@ -90,6 +95,7 @@ final class ModelCatalog {
     func invalidateAvailability(for provider: AgentProvider) {
         discovered.removeValue(forKey: provider)
         refreshed.removeValue(forKey: provider)
+        checkedThisLaunch.remove(provider)
         defaults?.removeObject(forKey: Self.key(provider, "discovered"))
         defaults?.removeObject(forKey: Self.key(provider, "refreshed"))
     }

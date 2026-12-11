@@ -3,11 +3,11 @@ import XCTest
 @testable import ThoughtStream
 
 final class RebalanceColumnsTests: XCTestCase {
-    func testRebalanceWidthFitsFiveColumnsAcrossViewport() {
-        for width: CGFloat in [600, 900, 1600, 3409] {
+    func testRebalanceWidthFitsFourColumnsAcrossViewport() {
+        for width: CGFloat in [600, 900, 1280, 1440, 1512, 1600, 3409] {
             for inset: CGFloat in [0, 8] {
                 let column = PaneLayout.rebalancedColumnWidth(viewport: NSSize(width: width, height: 700), paneInset: inset)
-                XCTAssertEqual(5 * (column + 2 * inset) + 4, width, accuracy: 0.001)
+                XCTAssertEqual(4 * (column + 2 * inset) + 3, width, accuracy: 0.001)
             }
         }
     }
@@ -17,7 +17,7 @@ final class RebalanceColumnsTests: XCTestCase {
         let oldStyle = InterfaceStyle.current
         InterfaceStyle.current = .roundedPanes
         defer { InterfaceStyle.current = oldStyle }
-        for count in [1, 3, 5, 6, 12] {
+        for count in [1, 3, 4, 5, 6, 12] {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: root) }
             let store = WorkspaceStateStore(url: root.appendingPathComponent("workspace.json"))
@@ -48,15 +48,15 @@ final class RebalanceColumnsTests: XCTestCase {
             button.performClick(nil)
             for _ in 0..<3 { canvas.fit(); content.layoutSubtreeIfNeeded() }
             XCTAssertEqual(columns.count, count)
-            for column in columns { XCTAssertEqual(column.view.frame.width, (canvas.viewport.width - 4) / 5 - 2 * PaneSurface.inset, accuracy: 1) }
+            for column in columns { XCTAssertEqual(column.view.frame.width, (canvas.viewport.width - 3) / 4 - 2 * PaneSurface.inset, accuracy: 1) }
             XCTAssertEqual(columns.first?.prompt.string, "Keep this draft")
             XCTAssertEqual(window.frame, originalWindow)
-            XCTAssertEqual(canvas.overflows.horizontal, count > 5)
+            XCTAssertEqual(canvas.overflows.horizontal, count > 4)
             window.setContentSize(NSSize(width: 900, height: 900))
             content.layoutSubtreeIfNeeded()
             canvas.fit()
-            for column in columns { XCTAssertEqual(column.view.frame.width, (canvas.viewport.width - 4) / 5 - 2 * PaneSurface.inset, accuracy: 1) }
-            XCTAssertEqual(canvas.overflows.horizontal, count > 5)
+            for column in columns { XCTAssertEqual(column.view.frame.width, (canvas.viewport.width - 3) / 4 - 2 * PaneSurface.inset, accuracy: 1) }
+            XCTAssertEqual(canvas.overflows.horizontal, count > 4)
             if count == 3 {
                 let header = try XCTUnwrap(button.superview)
                 let bitmap = try XCTUnwrap(header.bitmapImageRepForCachingDisplay(in: header.bounds))
@@ -73,7 +73,7 @@ final class RebalanceColumnsTests: XCTestCase {
             XCTAssertEqual(restoredColumns.count, count)
             let restoredCanvas = try XCTUnwrap(restored.window?.contentViewController.map(controllers)?.compactMap { $0 as? PaneCanvasController }.first)
             for column in restoredColumns {
-                XCTAssertEqual(column.view.frame.width, (restoredCanvas.viewport.width - 4) / 5 - 2 * PaneSurface.inset, accuracy: 1)
+                XCTAssertEqual(column.view.frame.width, (restoredCanvas.viewport.width - 3) / 4 - 2 * PaneSurface.inset, accuracy: 1)
             }
         }
     }
@@ -100,7 +100,7 @@ final class RebalanceColumnsTests: XCTestCase {
         canvas.shrinkColumnsToMinimum()
         for (column, height) in zip(columns, heights) {
             let inset = InterfaceStyle.hasRoundedPanes ? PaneSurface.inset : 0
-            XCTAssertEqual(column.view.frame.width, (canvas.viewport.width - 4) / 5 - 2 * inset, accuracy: 1)
+            XCTAssertEqual(column.view.frame.width, (canvas.viewport.width - 3) / 4 - 2 * inset, accuracy: 1)
             XCTAssertEqual(column.view.frame.height, height, accuracy: 1)
         }
     }
