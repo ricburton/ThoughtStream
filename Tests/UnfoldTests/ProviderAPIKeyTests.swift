@@ -296,7 +296,22 @@ final class ProviderAPIKeyTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let runtime = try GrokConnection.apiRuntime(resume: nil, root: root.appendingPathComponent("runtime"))
         try GrokConnection.prepareAPIKeyRuntime(runtime, model: "grok-fixture")
-        let executable = try fixture(root, provider: "grok", inspectionBehavior: "ignore-term")
+        // A cold Python startup on a hosted Mac can consume the whole timeout.
+        // Record the PID and key check with shell builtins before stalling that same PID.
+        let executable = root.appendingPathComponent("stalled-inspection")
+        let script = """
+        #!/bin/sh
+        set -e
+        test "$1" = inspect
+        trap '' TERM
+        present=false
+        if [ -n "${XAI_API_KEY:-}" ]; then present=true; fi
+        printf '{"keyPresent":%s}\\n' "$present" > calls.jsonl
+        printf %s "$$" > inspection.pid
+        exec /bin/sleep 10
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         let environment = GrokConnection.environment(for: "preflight-fixture", runtimeDirectory: runtime.directory,
                                                        inheriting: ["PATH": "/usr/bin:/bin"])
         let started = Date()
