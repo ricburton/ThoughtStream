@@ -2,7 +2,7 @@ name: Native Mac build
 on: [push, pull_request, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - run: python3 Scripts/Prepare-Source-Build.py
