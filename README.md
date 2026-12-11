@@ -2,7 +2,7 @@
 
 **[Download ThoughtStream for Mac](https://github.com/ricburton/ThoughtStream/releases/latest/download/ThoughtStream.dmg)**
 
-ThoughtStream allows you talk to all the popular models side-by-side. It is open source, native Swift source code. You can also talk to local models that are on your Mac.
+ThoughtStream is an open-source Swift app for chatting with several models side by side. On a Mac, you can use Codex, Claude Code, Gemini, Grok, or a local model.
 
 I made this for myself. If you find it useful, and want to change something, feel free to mould it to your needs.
 

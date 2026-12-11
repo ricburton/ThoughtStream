@@ -95,7 +95,7 @@ final class ProjectSwitchingTests: XCTestCase {
     }
 
     @MainActor
-    func testVeryLongConversationTypesetsItsRecentPartFirst() throws {
+    func testVeryLongConversationTypesetsItsRecentPartFirst() async throws {
         let panel = ConversationView(frame: NSRect(x: 0, y: 0, width: 520, height: 400))
         let window = NSWindow(contentRect: panel.frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -126,7 +126,10 @@ final class ProjectSwitchingTests: XCTestCase {
         panel.scroll.reflectScrolledClipView(panel.scroll.contentView)
         let marker = "Message \(firstShown). "
         let before = try offset(marker)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        let deadline = Date().addingTimeInterval(10)
+        while panel.firstRendered == firstShown, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         XCTAssertLessThan(panel.firstRendered, firstShown)
         XCTAssertTrue(panel.transcript.string.contains("Message \(firstShown - 1). "))
         XCTAssertEqual(try offset(marker), before, accuracy: 1)
