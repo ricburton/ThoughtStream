@@ -115,6 +115,14 @@ final class ProjectHistoryTests: XCTestCase {
         func descend(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descend) }
         let controller = try XCTUnwrap(workspace.window?.contentViewController)
         let sidebar = try XCTUnwrap(descend(controller.view).compactMap { $0 as? NSTableView }.first { $0.accessibilityLabel() == "Projects" })
+        func waitForDiscovery() async throws {
+            // A loading row can temporarily take the place of the missing chat.
+            let deadline = Date().addingTimeInterval(3)
+            while (0..<sidebar.numberOfRows).contains(where: { !workspace.tableView(sidebar, shouldSelectRow: $0) }) {
+                guard Date() < deadline else { return XCTFail("Project history is still loading") }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
         var imported: [UUID] = []
         defer {
             workspace.stopAll(); workspace.window?.close()
@@ -130,11 +138,11 @@ final class ProjectHistoryTests: XCTestCase {
         disclosure.performClick(nil)
         // Complete A's discovery while B is visible.
         workspace.selectProject(b.path)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await waitForDiscovery()
         XCTAssertTrue(columns(controller).first?.session === other)
         XCTAssertEqual(sidebar.numberOfRows, 5, "Both provider pages must deduplicate existing and closed threads")
         workspace.selectProject(a.path)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await waitForDiscovery()
         let pane = try XCTUnwrap(columns(controller).first)
         XCTAssertTrue(pane.session === existing)
         XCTAssertEqual(pane.prompt.string, "Keep my draft")
@@ -161,7 +169,7 @@ final class ProjectHistoryTests: XCTestCase {
         workspace.toggleProjectHistory(a.path)
         XCTAssertEqual(sidebar.numberOfRows, 1)
         workspace.toggleProjectHistory(a.path)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await waitForDiscovery()
         XCTAssertEqual(sidebar.numberOfRows, 4)
         workspace.stopAll()
         XCTAssertEqual(store.load()?.projects?[a.path]?.historyExpanded, true)
