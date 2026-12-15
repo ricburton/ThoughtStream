@@ -59,11 +59,17 @@ final class LiveFocusSequenceTests: XCTestCase {
         window.orderFront(nil)
         defer { window.close() }
         pane.append(StreamRecord(kind: "Reasoning summary", text: String(repeating: "Plan the change carefully. ", count: 40), itemID: "reasoning"), delta: true)
-        try await Task.sleep(nanoseconds: 350_000_000)
+        // The initial focus follows an asynchronous highlight pass. Start timing
+        // the reading pause only once that pass has produced an object.
+        let initialDeadline = Date().addingTimeInterval(3)
+        while pane.focusedLiveObject == nil, Date() < initialDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         XCTAssertEqual(pane.focusedLiveObject?.kind, "Reasoning")
         pane.append(StreamRecord(kind: "Code", text: (0..<35).map { "let value\($0) = \($0)" }.joined(separator: "\n"), language: "swift", itemID: "code"))
         pane.append(StreamRecord(kind: "Output", text: "Build passed.\n" + String(repeating: "Validation output\n", count: 40), itemID: "result"))
-        for _ in 0..<4 {
+        let codeDeadline = Date().addingTimeInterval(3)
+        while pane.focusedLiveObject?.freshCode != true, Date() < codeDeadline {
             pane.append(StreamRecord(kind: "Reasoning summary", text: "More live reasoning. ", itemID: "reasoning"), delta: true)
             try await Task.sleep(nanoseconds: 180_000_000)
         }

@@ -267,7 +267,7 @@ final class ProviderAPIKeyTests: XCTestCase {
             GrokConnection.sessionAPIKey = "preflight-fixture"
             let connection = GrokConnection(apiRuntimeRoot: root.appendingPathComponent("runtime"))
             defer { connection.stop() }
-            let executable = try fixture(root, provider: "grok", inspectionBehavior: "ignore-term")
+            let executable = try stalledGrokInspection(root)
             let sending = Task {
                 try await connection.send("never sent", attachments: [], executable: executable, project: root,
                                           model: "grok-fixture", effort: "high", resume: nil)
@@ -296,7 +296,7 @@ final class ProviderAPIKeyTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let runtime = try GrokConnection.apiRuntime(resume: nil, root: root.appendingPathComponent("runtime"))
         try GrokConnection.prepareAPIKeyRuntime(runtime, model: "grok-fixture")
-        let executable = try fixture(root, provider: "grok", inspectionBehavior: "ignore-term")
+        let executable = try stalledGrokInspection(root)
         let environment = GrokConnection.environment(for: "preflight-fixture", runtimeDirectory: runtime.directory,
                                                        inheriting: ["PATH": "/usr/bin:/bin"])
         let started = Date()
@@ -334,11 +334,32 @@ final class ProviderAPIKeyTests: XCTestCase {
         }
     }
 
+    // Install the signal disposition and record the PID before the timeout,
+    // independent of Python startup. exec keeps the same PID and ignored SIGTERM.
+    private func stalledGrokInspection(_ root: URL) throws -> URL {
+        let url = root.appendingPathComponent("grok")
+        let script = #"""
+        #!/bin/sh
+        trap '' TERM
+        inspect=false
+        key=false
+        [ "$1" = inspect ] && inspect=true
+        [ -n "$XAI_API_KEY" ] && key=true
+        printf '{"inspect":%s,"keyPresent":%s}\n' "$inspect" "$key" >> calls.jsonl
+        printf '%s' "$$" > inspection.pid
+        : > inspection.ready
+        exec /bin/sleep 6
+        """#
+        try script.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        return url
+    }
+
     private func fixture(_ root: URL, provider: String, managed: Bool = false, inspectionBehavior: String = "ready") throws -> URL {
         let url = root.appendingPathComponent(provider + ".py")
         let script = """
         #!/usr/bin/python3
-        import json, os, pathlib, signal, sys, time
+        import json, os, pathlib, sys, time
         provider = '\(provider)'
         key = os.environ.get('GEMINI_API_KEY' if provider == 'gemini' else 'XAI_API_KEY', '')
         inspecting = sys.argv[1:2] == ['inspect']
@@ -359,12 +380,10 @@ final class ProviderAPIKeyTests: XCTestCase {
             print(json.dumps(value), flush=True)
         if inspecting:
             behavior = '\(inspectionBehavior)'
-            if behavior == 'ignore-term':
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
             pathlib.Path('inspection.pid').write_text(str(os.getpid()))
             pathlib.Path('inspection.ready').touch()
             deadline = time.monotonic() + 6
-            while behavior == 'ignore-term' or behavior == 'wait' and not pathlib.Path('inspection.release').exists():
+            while behavior == 'wait' and not pathlib.Path('inspection.release').exists():
                 if time.monotonic() > deadline:
                     sys.exit(3)
                 time.sleep(0.01)
