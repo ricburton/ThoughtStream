@@ -38,7 +38,7 @@ final class PaneExpansionTests: XCTestCase {
     func testShrinkingAnExpandedColumnKeepsItsNeighborsAndReducesTheCanvas() throws {
         let ids = (0..<6).map { _ in UUID() }
         try withCanvas(PaneLayout.arranged(ids, as: .columns)!, ids: ids) { canvas, controller, window in
-            let split = try XCTUnwrap(controller.children.first as? NSSplitViewController).splitView
+            let split = try XCTUnwrap(controller.splitView)
             let before = controller.paneViews.map { $0.frame.width }
             let originalCanvas = canvas.canvasSize.width
             split.setPosition(before[0] + 120, ofDividerAt: 0)
@@ -61,13 +61,15 @@ final class PaneExpansionTests: XCTestCase {
         for style in [InterfaceStyle.standard, .roundedPanes] {
             InterfaceStyle.current = style
             let ids = (0..<4).map { _ in UUID() }
+            // Stay above the half-screen mode, which deliberately shows two columns.
+            let width = paneTestWindowWidth(atLeast: 800)
             try withCanvas(PaneLayout.arranged(ids, as: .columns)!, ids: ids,
-                           size: NSSize(width: 800, height: 900)) { canvas, controller, window in
+                           size: NSSize(width: width, height: 900)) { canvas, controller, window in
                 canvas.shrinkColumnsToMinimum()
                 window.contentView?.layoutSubtreeIfNeeded()
                 XCTAssertFalse(canvas.overflows.horizontal)
                 XCTAssertTrue(canvas.horizontalNavigation.isHidden)
-                let split = try XCTUnwrap(controller.children.first as? NSSplitViewController).splitView
+                let split = try XCTUnwrap(controller.splitView)
                 let originalWidth = try XCTUnwrap(controller.paneViews.first).frame.width
                 split.setPosition(originalWidth + 20, ofDividerAt: 0)
                 window.contentView?.layoutSubtreeIfNeeded()
@@ -91,9 +93,8 @@ final class PaneExpansionTests: XCTestCase {
             first: .split(vertical: true, fraction: 0.5, first: .pane(ids[0]), second: .pane(ids[1])),
             second: .split(vertical: true, fraction: 0.5, first: .pane(ids[2]), second: .pane(ids[3])))
         try withCanvas(model, ids: ids) { canvas, controller, window in
-            let rows = try XCTUnwrap(controller.children.first as? NSSplitViewController)
-            let row = try XCTUnwrap(rows.splitViewItems.first?.viewController as? PaneLayoutController)
-            let split = try XCTUnwrap(row.children.first as? NSSplitViewController).splitView
+            let row = try XCTUnwrap(controller.children.first as? PaneLayoutController)
+            let split = try XCTUnwrap(row.splitView)
             let before = controller.paneViews.map { $0.frame.width }
             split.setPosition(before[0] + 150, ofDividerAt: 0)
             window.contentView?.layoutSubtreeIfNeeded()
@@ -107,21 +108,16 @@ final class PaneExpansionTests: XCTestCase {
     @MainActor
     private func checkExpansion(_ model: PaneLayout, ids: [UUID], target: Int, preserved: [Int]? = nil) throws {
         try withCanvas(model, ids: ids) { canvas, controller, window in
-            @MainActor func splits(_ node: NSViewController) -> [NSSplitViewController] {
-                (node as? NSSplitViewController).map { [$0] + node.children.flatMap(splits) }
-                    ?? node.children.flatMap(splits)
-            }
             let panes = controller.paneViews
-            let split = try XCTUnwrap(splits(controller).first {
-                $0.splitView.isVertical && $0.splitViewItems.first?.viewController.view === panes[target]
-            }?.splitView)
+            let split = try XCTUnwrap(panes[target].superview as? NSSplitView)
+            let divider = try XCTUnwrap(split.arrangedSubviews.firstIndex(of: panes[target]))
             @MainActor func frames() -> [NSRect] { panes.map { controller.view.convert($0.bounds, from: $0) } }
             let before = frames()
             let originalCanvas = canvas.canvasSize.width
             let originalWindow = window.frame
-            let startWidth = try XCTUnwrap(split.subviews.first).frame.width
+            let startPosition = split.arrangedSubviews[divider].frame.maxX
             for delta: CGFloat in [40, 80, 120, 120] {
-                split.setPosition(startWidth + delta, ofDividerAt: 0)
+                split.setPosition(startPosition + delta, ofDividerAt: divider)
                 window.contentView?.layoutSubtreeIfNeeded()
             }
             for _ in 0..<5 { canvas.fit() }

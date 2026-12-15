@@ -68,25 +68,34 @@ final class TabSplitHostView: NSView {
         super.viewDidChangeEffectiveAppearance(); needsDisplay = true
     }
 
-    /// Choose the innermost pane under the pointer. The outer workspace host
-    /// may contain multiple nested splits, each with its own drop target.
+    // A window tracks at most one local title drag. Keep the previous target
+    // weak so ending a drag or removing a pane never retains a chat.
+    private static let previewTargets = NSMapTable<NSView, TabSplitHostView>.weakToWeakObjects()
+
+    /// Use AppKit's clipping and z-order, then walk only the hit view's parents.
+    /// A nested pane can decline a drop and let its enclosing host accept it.
     static func previewDestination(for payload: ChatTabDrag, at point: NSPoint, in root: NSView) -> (TabSplitHostView, TabSplitSide)? {
-        let hosts = dropHosts(in: root)
-        let match = hosts.compactMap { host -> (TabSplitHostView, TabSplitSide)? in
-            guard !host.isHiddenOrHasHiddenAncestor,
-                  let side = TabSplitSide.target(at: host.convert(point, from: nil), in: host.bounds),
-                  host.validate?(payload, side) == true else { return nil }
-            return (host, side)
-        }.first
-        for host in hosts {
-            if let (target, side) = match, host === target { host.showPreview(side) }
-            else { host.clearPreview() }
+        var hit = root.hitTest(root.superview?.convert(point, from: nil) ?? point)
+        while let view = hit {
+            if let host = view as? TabSplitHostView,
+               let side = TabSplitSide.target(at: host.convert(point, from: nil), in: host.bounds),
+               host.validate?(payload, side) == true {
+                if previewTargets.object(forKey: root) !== host {
+                    previewTargets.object(forKey: root)?.clearPreview()
+                    previewTargets.setObject(host, forKey: root)
+                }
+                host.showPreview(side)
+                return (host, side)
+            }
+            if view === root { break }
+            hit = view.superview
         }
-        return match
+        clearPreviews(in: root)
+        return nil
     }
-    static func clearPreviews(in root: NSView) { dropHosts(in: root).forEach { $0.clearPreview() } }
-    private static func dropHosts(in root: NSView) -> [TabSplitHostView] {
-        root.subviews.reversed().flatMap { dropHosts(in: $0) } + ((root as? TabSplitHostView).map { [$0] } ?? [])
+    static func clearPreviews(in root: NSView) {
+        previewTargets.object(forKey: root)?.clearPreview()
+        previewTargets.removeObject(forKey: root)
     }
 
     override func layout() {

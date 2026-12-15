@@ -9,6 +9,7 @@ enum ProviderSignIn {
         case .codex: return try await CodexConnection.ensureLocalSignIn(executable: executable, status: status)
         case .claude: return try await ClaudeConnection.ensureLocalSignIn(executable: executable, status: status)
         case .gemini, .grok: break
+        case .ergo, .openrouter: throw CodexConnection.error("Use this provider’s API-key or browser connection.")
         }
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("thoughtstream-login-" + UUID().uuidString)

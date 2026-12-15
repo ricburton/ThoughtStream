@@ -1,6 +1,6 @@
 import Foundation
 
-enum StreamKind: String { case prose = "Agent", reasoning = "Reasoning summary", command = "Command", code = "Code", output = "Output", change = "File change", error = "Error", system = "Session", user = "You", tool = "Tool", compaction = "Context compaction" }
+enum StreamKind: String { case prose = "Agent", image = "Image", reasoning = "Reasoning summary", command = "Command", code = "Code", output = "Output", change = "File change", error = "Error", system = "Session", user = "You", tool = "Tool", compaction = "Context compaction" }
 
 struct StreamRecord: Codable, Equatable {
     var kind: String
@@ -57,7 +57,7 @@ struct FeedBuffer {
         // Runtime bookkeeping may arrive after completion. Keep it available
         // just before the answer, until a new conversational message begins.
         if records.last?.isFinalResponse == true,
-           ![StreamKind.user.rawValue, StreamKind.prose.rawValue, StreamKind.reasoning.rawValue, StreamKind.error.rawValue].contains(record.kind) {
+           ![StreamKind.user.rawValue, StreamKind.prose.rawValue, StreamKind.image.rawValue, StreamKind.reasoning.rawValue, StreamKind.error.rawValue].contains(record.kind) {
             let index = records.count - 1
             records.insert(record, at: index)
             return index

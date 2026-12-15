@@ -40,6 +40,7 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
     private var pendingHeightRows = IndexSet()
     private var heightUpdateScheduled = false
     private var lastViewportSize = NSSize.zero
+    private var needsTextScaleUpdate = false
     private var resizing = false
     private var resizeAnchor: (text: FeedTextScrollAnchor?, row: Int, offset: CGFloat)?
     private var resizeAnchorExpiry: DispatchWorkItem?
@@ -48,10 +49,12 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
     private var pythonRows: [String: Set<Int>] = [:]
     private var deferredAnalysis: [Int: DispatchWorkItem] = [:]
     private var images: [String: NSImage] = [:]
+    private var imageGeneration = 0
     private var pendingImages = Set<String>()
     private var imageFailures = Set<String>()
     private var imageRows: [String: Set<Int>] = [:]
     private var positionObserver: NSObjectProtocol?
+    private var positionUpdatePending = false
     private var restoringPosition = false
     private var pendingViewState: StreamViewState?
     private var viewStateGeneration = 0
@@ -83,7 +86,10 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
     var onConversationReplace: (([StreamRecord]) -> Void)?
     var onConversationQueueUpdate: (([StreamRecord]) -> Void)?
     var onConversationFinalize: ((StreamRecord) -> Void)?
-    var projectDirectory: URL?
+    var onProjectChange: ((URL?) -> Void)?
+    var projectDirectory: URL? {
+        didSet { if projectDirectory != oldValue { onProjectChange?(projectDirectory) } }
+    }
     var records: [StreamRecord] { feed.records }
     func setCanvasColor(_ color: NSColor) {
         loadViewIfNeeded()
@@ -112,14 +118,7 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         scroll.contentView.postsBoundsChangedNotifications = true
         highlights.onJump = { [weak self] in self?.jump(to: $0) }
         positionObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                if let self, !self.resizing, self.resizeAnchorExpiry == nil, self.follow.state == .off {
-                    self.resizeAnchor = nil
-                    self.captureResizeAnchor()
-                }
-                self?.resumeIfReturnedToLatest()
-                self?.publishViewState()
-            }
+            MainActor.assumeIsolated { self?.schedulePositionUpdate() }
         }
         follow.state = .on; follow.target = self; follow.action = #selector(followChanged)
         follow.font = Typography.caption
@@ -188,6 +187,10 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         for child in [controlBar, rain, navigatorSplit, latestPill] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
         rain.isRaining = InterfaceStyle.isMatrix
         barHeight = bar.heightAnchor.constraint(equalToConstant: PaneSpacing.controlHeight)
+        // The split can hide the activity area by reducing its height to
+        // zero. Keep the toolbar's intrinsic height out of that decision.
+        let feedBottom = navigatorSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        feedBottom.priority = .init(999)
         NSLayoutConstraint.activate([
             latestPill.centerXAnchor.constraint(equalTo: scroll.centerXAnchor), latestPill.bottomAnchor.constraint(equalTo: scroll.bottomAnchor, constant: -14),
             rain.topAnchor.constraint(equalTo: navigatorSplit.topAnchor), rain.bottomAnchor.constraint(equalTo: navigatorSplit.bottomAnchor), rain.leadingAnchor.constraint(equalTo: navigatorSplit.leadingAnchor), rain.trailingAnchor.constraint(equalTo: navigatorSplit.trailingAnchor),
@@ -195,7 +198,7 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
             rows.leadingAnchor.constraint(equalTo: controlBar.leadingAnchor, constant: PaneSpacing.textInset), rows.trailingAnchor.constraint(equalTo: controlBar.trailingAnchor, constant: -PaneSpacing.textInset), rows.topAnchor.constraint(equalTo: controlBar.topAnchor, constant: 4), rows.bottomAnchor.constraint(equalTo: controlBar.bottomAnchor, constant: -4),
             bar.widthAnchor.constraint(equalTo: rows.widthAnchor), barHeight,
             searchRow.widthAnchor.constraint(equalTo: rows.widthAnchor), searchRow.heightAnchor.constraint(equalToConstant: PaneSpacing.controlHeight),
-            navigatorSplit.topAnchor.constraint(equalTo: controlBar.bottomAnchor), navigatorSplit.leadingAnchor.constraint(equalTo: view.leadingAnchor), navigatorSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor), navigatorSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            navigatorSplit.topAnchor.constraint(equalTo: controlBar.bottomAnchor), navigatorSplit.leadingAnchor.constraint(equalTo: view.leadingAnchor), navigatorSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor), feedBottom
         ])
         applyChrome()
     }
@@ -260,8 +263,13 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
 
     override func viewDidLayout() {
         super.viewDidLayout()
+        // A chat-only pane still receives the feed. Rewrap its rows at
+        // the latest width when the activity view is shown again.
+        guard !view.isHidden else { return }
         let viewportSize = scroll.contentSize
-        guard viewportSize != lastViewportSize, !resizing else { return }
+        guard viewportSize != lastViewportSize || needsTextScaleUpdate, !resizing else { return }
+        let reformat = needsTextScaleUpdate
+        needsTextScaleUpdate = false
         captureResizeAnchor()
         let widthChanged = abs(viewportSize.width - lastViewportSize.width) > 0.5
         lastViewportSize = viewportSize
@@ -271,14 +279,21 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         NSAnimationContext.current.allowsImplicitAnimation = false
         defer { NSAnimationContext.endGrouping(); resizing = false }
         scrollMotion.cancel()
-        if widthChanged {
-            table.sizeLastColumnToFit()
+        if widthChanged || reformat {
+            if widthChanged { table.sizeLastColumnToFit() }
             var changed = IndexSet()
             // Offscreen heights remain estimates until those rows appear.
             // Reflow only instantiated views; never reload the table on resize.
             table.enumerateAvailableRowViews { rowView, row in
-                guard let content = rowView.view(atColumn: 0) as? NativeFeedRow else { return }
-                let height = content.reflow(width: self.contentWidth, images: self.images)
+                guard self.records.indices.contains(row),
+                      let content = rowView.view(atColumn: 0) as? NativeFeedRow else { return }
+                let height: CGFloat
+                if reformat {
+                    height = content.update(blocks: self.blocks(row), width: self.contentWidth, images: self.images,
+                                            reveal: self.textReveals[row], accent: self.rowAccent(row))
+                } else {
+                    height = content.reflow(width: self.contentWidth, images: self.images)
+                }
                 if self.heights[row] != height { self.heights[row] = height; changed.insert(row) }
             }
             if !changed.isEmpty { table.noteHeightOfRows(withIndexesChanged: changed) }
@@ -298,8 +313,22 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         resizeAnchorExpiry = expiry
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: expiry)
     }
+    private func schedulePositionUpdate() {
+        guard !positionUpdatePending else { return }
+        positionUpdatePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.positionUpdatePending = false
+            if !self.resizing, self.resizeAnchorExpiry == nil, self.follow.state == .off {
+                self.resizeAnchor = nil
+                self.captureResizeAnchor()
+            }
+            self.resumeIfReturnedToLatest()
+            self.publishViewState()
+        }
+    }
     private func captureResizeAnchor() {
-        guard !resizing, !records.isEmpty else { return }
+        guard !resizing, !records.isEmpty, follow.state == .off || liveFocus != nil || hasSelection else { return }
         let viewport = scroll.documentVisibleRect
         if resizeAnchor?.text?.isAttached(to: table) == false { resizeAnchor = nil }
         guard resizeAnchor == nil else { return }
@@ -438,7 +467,7 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
     private func blocks(_ row: Int) -> [NativeFeedBlock] {
         if let value = rendered[row] { return value }
         guard records.indices.contains(row) else { return [] }
-        var renderer = NativeFeedRenderer(size: renderSize, analyses: analyses)
+        var renderer = NativeFeedRenderer(size: renderSize, analyses: analyses, project: projectDirectory)
         var value = renderer.render(records[row])
         let requests = renderer.requestedCode
         deferredAnalysis.removeValue(forKey: row)?.cancel()
@@ -460,13 +489,23 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
             let key = reference.source
             imageRows[key, default: []].insert(row)
             if imageFailures.contains(key) {
-                value[index] = .text(NSAttributedString(string: "Image unavailable", attributes: [.font: NSFont.systemFont(ofSize: renderSize), .foregroundColor: FeedPalette.muted])); continue
+                let font = NSFont.systemFont(ofSize: renderSize)
+                if let url = reference.originalURL(in: projectDirectory) {
+                    value[index] = .text(NSAttributedString(string: "Open original image", attributes: [
+                        .font: font, .link: url, .foregroundColor: FeedPalette.blue, .underlineStyle: NSUnderlineStyle.single.rawValue
+                    ]))
+                } else {
+                    value[index] = .text(NSAttributedString(string: "Image unavailable", attributes: [.font: font, .foregroundColor: FeedPalette.muted]))
+                }
+                continue
             }
             guard images[key] == nil, pendingImages.insert(key).inserted else { continue }
-            let project = projectDirectory, generation = viewStateGeneration
+            // Following a reply or restoring the scroll position must not
+            // discard the result and leave this source pending forever.
+            let project = projectDirectory, generation = imageGeneration
             Task { [weak self] in
                 let data = try? await NativeImageStore.shared.data(for: reference, project: project)
-                guard let self, self.viewStateGeneration == generation else { return }
+                guard let self, self.imageGeneration == generation else { return }
                 if let data, let image = NSImage(data: data) { self.images[key] = image }
                 else { self.imageFailures.insert(key) }
                 self.pendingImages.remove(key); self.refreshRows(self.imageRows[key] ?? [])
@@ -696,6 +735,7 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         textReveals.removeAll()
         rendered.removeAll(); heights.removeAll(); pythonRows.removeAll(); imageRows.removeAll()
         renderedOrder.removeAll()
+        imageGeneration += 1
         images.removeAll(); pendingImages.removeAll(); imageFailures.removeAll()
         analyses.removeAll(); pendingPython.removeAll()
         deferredAnalysis.values.forEach { $0.cancel() }; deferredAnalysis.removeAll()
@@ -768,15 +808,12 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
         follow.title = compact ? "Live" : "Follow live"
         follow.toolTip = compact ? "Follow live activity" : nil
         guard retypeset else { return }
-        resetResizeAnchor()
-        let following = follow.state == .on
-        let top = table.row(at: NSPoint(x: 1, y: scroll.documentVisibleRect.minY))
-        rendered.removeAll(); heights.removeAll(); textReveals.removeAll(); table.reloadData()
-        if following { followLatest(animated: false) }
-        else if records.indices.contains(top) {
-            table.layoutSubtreeIfNeeded()
-            scrollTo(y: table.rect(ofRow: top).minY)
-        }
+        // Reformat the existing rows once, at their final width. A full
+        // reload discards the selection and lays out even hidden activity.
+        captureResizeAnchor()
+        rendered.removeAll(); renderedOrder.removeAll(); textReveals.removeAll()
+        needsTextScaleUpdate = true
+        view.needsLayout = true
     }
     /// Fonts and wrapping differ between styles, so every row is typeset again.
     func applyInterfaceStyle() {
@@ -1010,10 +1047,19 @@ final class StreamPane: NSViewController, NSTableViewDataSource, NSTableViewDele
     private func showHTML(_ html: String) {
         let preview = HTMLPreviewWindow(html: html); previews.append(preview); preview.showWindow(nil)
     }
-    private func showImage(_ image: NSImage) {
+    func showImage(_ reference: NativeImageReference, preview: NSImage) {
+        if let image = images[reference.source] { showImage(image, title: reference.displayTitle); return }
+        Task { [weak self, projectDirectory] in
+            let data = try? await NativeImageStore.shared.data(for: reference, project: projectDirectory)
+            self?.showImage(data.flatMap(NSImage.init(data:)) ?? preview, title: reference.displayTitle)
+        }
+    }
+    private func showImage(_ image: NSImage, title: String = "Image") {
+        previews.removeAll { $0.window?.isVisible != true }
         let imageView = NSImageView(); imageView.image = image; imageView.imageScaling = .scaleProportionallyUpOrDown; imageView.animates = true
+        imageView.setAccessibilityLabel(title)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 680), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.title = "Image"; window.contentView = imageView; window.isReleasedWhenClosed = false; window.center()
+        window.title = title; window.contentView = imageView; window.isReleasedWhenClosed = false; window.center()
         let preview = NSWindowController(window: window); previews.append(preview); preview.showWindow(nil)
     }
 }

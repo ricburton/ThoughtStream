@@ -39,34 +39,72 @@ final class ServiceTierTests: XCTestCase {
     }
 
     @MainActor
-    func testSpeedPickerAlwaysOffersUltrafastAndPreservesSelection() throws {
+    func testSpeedPickerFollowsSelectedAstraModelAndAccountCapabilities() throws {
         let defaults = UserDefaults.standard
         let keys = ["thoughtstream.provider", "unfold.inference.model", "unfold.inference.effort", "unfold.inference.tier"]
         let previous = keys.map { defaults.object(forKey: $0) }
         defer { for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) } }
         AgentProvider.codex.select()
-        let requested = InferenceSettings(model: "gpt-6.1-sol", effort: "high", tier: "ultrafast")
+        let requested = InferenceSettings(model: "gpt-6.2-astra", effort: "high", tier: "ultrafast")
         InferenceSettings(model: requested.model, effort: requested.effort, tier: "default").save()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let controller = WorkspaceWindow(restoredSessions: [], stateStore: WorkspaceStateStore(url: root.appendingPathComponent("workspace.json")))
         defer { controller.stopAll(); controller.window?.close(); try? FileManager.default.removeItem(at: root) }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let content = try XCTUnwrap(controller.window?.contentView)
-        let speed = try XCTUnwrap(descendants(content).compactMap { $0 as? NSPopUpButton }
-            .first { $0.accessibilityLabel() == "Speed" })
-        XCTAssertEqual(speed.itemTitles, ["Standard", "Fast", "Ultrafast"])
+        let controls = descendants(content).compactMap { $0 as? NSPopUpButton }
+        let model = try XCTUnwrap(controls.first { $0.accessibilityLabel() == "Model" })
+        let speed = try XCTUnwrap(controls.first { $0.accessibilityLabel() == "Speed" })
+        XCTAssertEqual(speed.itemTitles, ["Standard"])
         XCTAssertEqual(controller.chosenSettings.tier, "default")
+        let astra63: [String: Any] = ["model": "gpt-6.3-astra", "serviceTiers": [["id": "priority"]]]
+        let astra62: [String: Any] = ["model": requested.model, "additionalSpeedTiers": ["fast", "ultrafast"]]
+        controller.applyModelList([astra63, astra62])
+        XCTAssertEqual(speed.itemTitles, ["Standard", "Fast", "Ultrafast"])
         speed.selectItem(withTitle: "Ultrafast")
         XCTAssertTrue(try XCTUnwrap(speed.selectedItem).isEnabled)
         XCTAssertTrue(speed.sendAction(speed.action, to: speed.target))
         XCTAssertEqual(InferenceSettings.load(), requested)
-        controller.applyModelList(fastOnly)
-        XCTAssertEqual(speed.itemTitles, ["Standard", "Fast", "Ultrafast"])
-        XCTAssertEqual(controller.chosenSettings.tier, "ultrafast")
-        controller.applyModelList([["model": requested.model, "additionalSpeedTiers": ["fast", "ultrafast"]]])
+
+        controller.applyModelList([astra63, ["model": requested.model, "additionalSpeedTiers": ["fast"]]])
+        XCTAssertEqual(speed.itemTitles, ["Standard", "Fast"])
+        XCTAssertEqual(controller.chosenSettings.tier, "fast")
+        XCTAssertEqual(InferenceSettings.load(), requested, "A passive refresh must not erase the saved speed")
+        controller.applyModelList([astra63, astra62])
         XCTAssertEqual(speed.itemTitles, ["Standard", "Fast", "Ultrafast"])
         XCTAssertEqual(controller.chosenSettings, requested)
-        XCTAssertEqual(InferenceSettings.load(), requested)
+
+        model.select(try XCTUnwrap(model.itemArray.first { $0.representedObject as? String == "gpt-6.3-astra" }))
+        XCTAssertTrue(model.sendAction(model.action, to: model.target))
+        XCTAssertEqual(speed.itemTitles, ["Standard", "Fast"])
+        XCTAssertEqual(speed.titleOfSelectedItem, "Fast")
+        XCTAssertEqual(controller.chosenSettings, InferenceSettings(model: "gpt-6.3-astra", effort: "high", tier: "fast"))
+        XCTAssertEqual(InferenceSettings.load(), controller.chosenSettings)
+
+        model.select(try XCTUnwrap(model.itemArray.first { $0.representedObject as? String == requested.model }))
+        XCTAssertTrue(model.sendAction(model.action, to: model.target))
+        XCTAssertEqual(speed.itemTitles, ["Standard", "Fast", "Ultrafast"])
+        XCTAssertEqual(controller.chosenSettings.tier, "fast")
+    }
+
+    @MainActor
+    func testSpeedPickerResolvesStaleAstra63ChatWithoutRewritingItsSettings() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let session = Session(project: root, storageRoot: root, provider: .codex)
+        let saved = InferenceSettings(model: "gpt-6.3-astra", effort: "max", tier: "ultrafast")
+        session.setInferenceSettings(saved)
+        let controller = WorkspaceWindow(restoredSessions: [session], stateStore: WorkspaceStateStore(url: root.appendingPathComponent("workspace.json")))
+        defer { controller.stopAll(); controller.window?.close(); try? FileManager.default.removeItem(at: root) }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let speed = try XCTUnwrap(descendants(content).compactMap { $0 as? NSPopUpButton }
+            .first { $0.accessibilityLabel() == "Speed" })
+        XCTAssertEqual(speed.itemTitles, ["Standard"])
+        XCTAssertEqual(controller.chosenSettings.tier, "default")
+        session.onModels?([["model": saved.model, "additionalSpeedTiers": ["fast"]]])
+        XCTAssertEqual(speed.itemTitles, ["Standard", "Fast"])
+        XCTAssertEqual(controller.chosenSettings, InferenceSettings(model: saved.model, effort: saved.effort, tier: "fast"))
+        XCTAssertEqual(session.inferenceSettings, saved)
     }
 
     @MainActor

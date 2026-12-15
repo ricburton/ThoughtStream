@@ -11,10 +11,10 @@ final class ProviderSignInTests: XCTestCase {
             submissions.append(provider)
             return "Signed in"
         }
-        XCTAssertEqual(controls.map { $0.connectLocal.title }, [
+        XCTAssertEqual(controls.filter { $0.provider.supportsLocalSignIn }.map { $0.connectLocal.title }, [
             "Sign In with ChatGPT", "Sign In with Claude", "Sign In with Google", "Sign In with Grok"
         ])
-        for control in controls {
+        for control in controls where control.provider.supportsLocalSignIn {
             control.connectLocal.performClick(nil)
             for _ in 0..<50 where !control.connectKey.isEnabled { await Task.yield() }
             XCTAssertEqual(submissions.last, control.provider)

@@ -85,11 +85,44 @@ indirect enum PaneLayout: Codable, Equatable {
     func permitsSplit(of id: UUID) -> Bool { ids.contains(id) }
 
     var ids: [UUID] {
-        switch self {
-        case .pane(let id): return [id]
-        case .split(_, _, let first, let second): return first.ids + second.ids
+        var result: [UUID] = []
+        func collect(_ pane: PaneLayout) {
+            switch pane {
+            case .pane(let id): result.append(id)
+            case .split(_, _, let first, let second): collect(first); collect(second)
+            }
         }
+        collect(self)
+        return result
     }
+
+    /// Convert between a binary saved layout and the lanes of one native
+    /// split. Account for each interior divider before applying its fraction.
+    func forEachLane(vertical: Bool, extent: CGFloat, divider: CGFloat = 1,
+                     _ visit: (PaneLayout, CGFloat) -> Void) {
+        guard case let .split(axis, fraction, first, second) = self, axis == vertical else {
+            visit(self, max(0, extent))
+            return
+        }
+        let content = max(0, extent - divider)
+        let share = fraction.isFinite ? min(1, max(0, fraction)) : 0.5
+        first.forEachLane(vertical: vertical, extent: content * share, divider: divider, visit)
+        second.forEachLane(vertical: vertical, extent: content * (1 - share), divider: divider, visit)
+    }
+
+    static func joinLanes(_ lanes: [(layout: PaneLayout, extent: CGFloat)], vertical: Bool,
+                          divider: CGFloat = 1) -> PaneLayout {
+        func join(_ range: Range<Int>) -> (layout: PaneLayout, extent: CGFloat) {
+            if range.count == 1 { return lanes[range.lowerBound] }
+            let middle = range.lowerBound + range.count / 2
+            let left = join(range.lowerBound..<middle), right = join(middle..<range.upperBound)
+            let content = left.extent + right.extent
+            return (.split(vertical: vertical, fraction: content > 0 ? left.extent / content : 0.5,
+                           first: left.layout, second: right.layout), content + divider)
+        }
+        return join(lanes.indices).layout
+    }
+
     /// Older workspaces saved long rows as a chain of nested split views.
     /// Regroup only deep trees, carrying each lane's size across the dividers.
     func shorteningDeepSplits(canvasSize: NSSize?) -> PaneLayout {
@@ -105,28 +138,12 @@ indirect enum PaneLayout: Codable, Equatable {
         func rebuild(_ node: PaneLayout, size: NSSize) -> PaneLayout {
             guard case let .split(vertical, _, _, _) = node else { return node }
             var lanes: [(layout: PaneLayout, extent: CGFloat)] = []
-            func collect(_ part: PaneLayout, extent: CGFloat) {
-                if case let .split(axis, fraction, first, second) = part, axis == vertical {
-                    let content = max(0, extent - 1)
-                    let share = fraction.isFinite ? min(1, max(0, fraction)) : 0.5
-                    collect(first, extent: content * share)
-                    collect(second, extent: content * (1 - share))
-                } else {
-                    let laneSize = vertical ? NSSize(width: extent, height: size.height)
-                                            : NSSize(width: size.width, height: extent)
-                    lanes.append((rebuild(part, size: laneSize), extent))
-                }
+            node.forEachLane(vertical: vertical, extent: vertical ? size.width : size.height) { part, extent in
+                let laneSize = vertical ? NSSize(width: extent, height: size.height)
+                                        : NSSize(width: size.width, height: extent)
+                lanes.append((rebuild(part, size: laneSize), extent))
             }
-            collect(node, extent: vertical ? size.width : size.height)
-            func join(_ range: Range<Int>) -> (layout: PaneLayout, extent: CGFloat) {
-                if range.count == 1 { return lanes[range.lowerBound] }
-                let middle = range.lowerBound + range.count / 2
-                let left = join(range.lowerBound..<middle), right = join(middle..<range.upperBound)
-                let content = left.extent + right.extent
-                return (.split(vertical: vertical, fraction: content > 0 ? left.extent / content : 0.5,
-                               first: left.layout, second: right.layout), content + 1)
-            }
-            return join(lanes.indices).layout
+            return Self.joinLanes(lanes, vertical: vertical)
         }
         return rebuild(self, size: size)
     }
@@ -154,14 +171,10 @@ indirect enum PaneLayout: Codable, Equatable {
         guard !ids.isEmpty else { return nil }
         let columns = min(ids.count, max(1, requested ?? Int(Double(ids.count).squareRoot().rounded(.up))))
         let rows = stride(from: 0, to: ids.count, by: columns).map { Array(ids[$0..<min($0 + columns, ids.count)]) }
-        func chain(_ parts: [PaneLayout], weights: [Int], vertical: Bool) -> PaneLayout {
-            guard parts.count > 1 else { return parts[0] }
-            let total = weights.reduce(0, +)
-            return .split(vertical: vertical, fraction: Double(weights[0]) / Double(total), first: parts[0],
-                          second: chain(Array(parts.dropFirst()), weights: Array(weights.dropFirst()), vertical: vertical))
+        let rowLayouts = rows.map { row in
+            joinLanes(row.map { (.pane($0), 1) }, vertical: true, divider: 0)
         }
-        let rowLayouts = rows.map { row in chain(row.map(PaneLayout.pane), weights: row.map { _ in 1 }, vertical: true) }
-        return chain(rowLayouts, weights: rows.map { _ in 1 }, vertical: false)
+        return joinLanes(rowLayouts.map { ($0, 1) }, vertical: false, divider: 0)
     }
 
     /// The column count whose panes come closest to a readable upright shape
@@ -241,6 +254,8 @@ struct ProjectViewState: Codable {
     /// Present after manual resizing, even when no extra canvas space was needed.
     var paneCanvasSize: NSSize?
     var compactColumnSizing: Bool?
+    /// The pane-area width columns keep after the window was made narrower.
+    var heldPaneAreaWidth: Double?
     var panes: [PaneViewState]?
     var focusedPane: UUID?
     var primary: UUID?
@@ -278,6 +293,8 @@ extension ProjectViewState {
         var seen = Set<UUID>()
         var tree: PaneLayout?
         var focus = focusedPane
+        let regionsByID = Dictionary((regions ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let panesByID = Dictionary((panes ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var owners: [UUID: UUID] = [:]
         for pane in panes ?? [] {
             if let chat = pane.session, owners[chat] == nil || pane.id == focusedPane { owners[chat] = pane.id }
@@ -290,9 +307,10 @@ extension ProjectViewState {
         func join(_ first: PaneLayout?, _ second: PaneLayout?, vertical: Bool = true, fraction: Double? = nil) -> PaneLayout? {
             guard let first else { return second }
             guard let second else { return first }
+            if let fraction { return .split(vertical: vertical, fraction: fraction, first: first, second: second) }
             let firstCount = vertical ? first.dimensions.columns : first.dimensions.rows
             let secondCount = vertical ? second.dimensions.columns : second.dimensions.rows
-            let share = fraction ?? Double(firstCount) / Double(firstCount + secondCount)
+            let share = Double(firstCount) / Double(firstCount + secondCount)
             return .split(vertical: vertical, fraction: share, first: first, second: second)
         }
         /// Keep a large migrated tab group shallow. Left-folding hundreds of
@@ -312,8 +330,8 @@ extension ProjectViewState {
             case .split(let vertical, let fraction, let first, let second):
                 return join(visit(first), visit(second), vertical: vertical, fraction: fraction)
             case .pane(let id):
-                if let regions { return regions.first { $0.id == id }.flatMap(append) }
-                guard let old = panes?.first(where: { $0.id == id }) else { return nil }
+                if regions != nil { return regionsByID[id].flatMap(append) }
+                guard let old = panesByID[id] else { return nil }
                 let ids = old.tabs + (old.session.map { [$0] } ?? [])
                 var branch: [PaneLayout] = []
                 for chat in ids {

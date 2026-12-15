@@ -36,13 +36,8 @@ final class ColumnResizePerformanceTests: XCTestCase {
         }
         canvas.view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
-        func splits(_ node: NSViewController) -> [NSSplitViewController] {
-            (node as? NSSplitViewController).map { [$0] + node.children.flatMap(splits) } ?? node.children.flatMap(splits)
-        }
         let firstHost = try XCTUnwrap(columns[0].view.superview)
-        let divider = try XCTUnwrap(splits(controller).first {
-            $0.splitView.isVertical && $0.splitViewItems.first?.viewController.view === firstHost
-        }?.splitView)
+        let divider = try XCTUnwrap(firstHost.superview as? NSSplitView)
         let initial = columns.map { $0.view.bounds.size }
         let transcripts = columns.map { $0.conversation.transcript }
         var neighborFrameChanges = 0

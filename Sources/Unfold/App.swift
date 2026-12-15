@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // Conversations occupy individual regions; system window tabs add another layer
         // and add "Merge All Windows" style items to the Window menu.
         NSWindow.allowsAutomaticWindowTabbing = false
+        AccountProvider.restoreSavedKeys()
         let workspace = WorkspaceWindow()
         self.workspace = workspace
         appUpdater = AppUpdateController { [weak self] in self?.workspace?.hasActiveWork ?? false }
@@ -92,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let file = group("File", [
             entry("New Chat", #selector(WorkspaceWindow.newChat(_:)), "n"),
             entry("Open Project…", #selector(WorkspaceWindow.openProject(_:)), "o"),
+            entry("Remote Computers…", #selector(WorkspaceWindow.showRemoteComputers(_:)), "r", [.command, .shift]),
             entry("Remove Project", #selector(WorkspaceWindow.removeCurrentProject(_:))),
             separator,
             entry("Close Chat", #selector(WorkspaceWindow.closeTab(_:)), "w"),
@@ -102,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             entry("Export Protocol…", #selector(WorkspaceWindow.exportLog(_:)), "e", [.command, .shift])
         ], target: workspace)
         alias(file, #selector(WorkspaceWindow.newChat(_:)), "t")
+        alias(file, #selector(WorkspaceWindow.showRemoteComputers(_:)), "R", [.command, .shift])
 
         let edit = group("Edit", [
             entry("Undo", Selector(("undo:")), "z"), entry("Redo", Selector(("redo:")), "z", [.command, .shift]),
@@ -178,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         let session = group("Session", [
             entry("Send or Steer", #selector(WorkspaceWindow.send(_:))),
+            entry("Use Selection as Remote Command…", #selector(WorkspaceWindow.reviewRemoteCommand(_:))),
             entry("Interrupt", #selector(WorkspaceWindow.interrupt(_:)), ".")
         ], target: workspace)
         alias(session, #selector(WorkspaceWindow.interrupt(_:)), "\u{1b}")

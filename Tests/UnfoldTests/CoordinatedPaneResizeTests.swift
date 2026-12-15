@@ -37,9 +37,7 @@ final class CoordinatedPaneResizeTests: XCTestCase {
         }
         var splits: [NSSplitView] {
             func collect(_ node: NSViewController) -> [NSSplitView] {
-                let split = (node as? NSSplitViewController).flatMap {
-                    $0.splitViewItems.allSatisfy { $0.viewController is PaneLayoutController } ? $0.splitView : nil
-                }
+                let split = (node as? PaneLayoutController)?.splitView
                 return (split.map { [$0] } ?? []) + node.children.flatMap(collect)
             }
             return collect(controller)
@@ -73,8 +71,8 @@ final class CoordinatedPaneResizeTests: XCTestCase {
     /// Exercise the real mouseDown tracking loop without the global event queue,
     /// which may coalesce a synthetic drag with the current pointer location.
     @MainActor
-    private func drag(_ split: NSSplitView, fixture: Fixture, deltas: [CGFloat]) throws {
-        let first = try XCTUnwrap(split.subviews.first)
+    private func drag(_ split: NSSplitView, divider: Int = 0, fixture: Fixture, deltas: [CGFloat]) throws {
+        let first = split.arrangedSubviews[divider]
         let start: NSPoint
         if split.isVertical { start = NSPoint(x: first.frame.maxX + 0.5, y: split.bounds.midY) }
         else { start = NSPoint(x: split.bounds.midX, y: first.frame.maxY + 0.5) }
@@ -115,7 +113,8 @@ final class CoordinatedPaneResizeTests: XCTestCase {
                 check(fixture.sizes(vertical: vertical), [600, 600, 600, 600])
                 // A fixed-size host exchanges space at the grabbed boundary.
                 // The two earlier panes keep their widths in either axis.
-                try drag(fixture.splits.last!, fixture: fixture, deltas: [20, 60, 90])
+                XCTAssertEqual(fixture.splits.count, 1)
+                try drag(fixture.splits[0], divider: 2, fixture: fixture, deltas: [20, 60, 90])
                 check(fixture.sizes(vertical: vertical), [600, 600, 690, 510])
                 XCTAssertTrue(column.stream === stream)
                 XCTAssertEqual(column.prompt.string, "Preserve draft and selection")
@@ -135,7 +134,7 @@ final class CoordinatedPaneResizeTests: XCTestCase {
                     + (style == .roundedPanes ? 2 * PaneSurface.inset : 0)
                 fixture.splits[0].setPosition(-1000, ofDividerAt: 0)
                 XCTAssertEqual(fixture.sizes(vertical: vertical)[0], minimum, accuracy: 1)
-                fixture.splits.last!.setPosition(10000, ofDividerAt: 0)
+                fixture.splits[0].setPosition(10000, ofDividerAt: 2)
                 XCTAssertEqual(fixture.sizes(vertical: vertical).last!, minimum, accuracy: 1)
             }
         }
@@ -171,7 +170,7 @@ final class CoordinatedPaneResizeTests: XCTestCase {
             first: chain(ids[0..<2], vertical: true), second: chain(ids[2..<4], vertical: true))
         let fixture = Fixture(ids: ids, layout: layout, size: NSSize(width: 1603, height: 900))
         defer { fixture.close() }
-        fixture.splits[0].setPosition(701, ofDividerAt: 0)
+        fixture.splits[0].setPosition(701, ofDividerAt: 1)
         check(fixture.sizes(vertical: true), [400, 300, 500, 400])
         // Restore in a fresh controller to verify persisted fractions independently.
         let columns = ids.map { ChatColumn(id: $0) }

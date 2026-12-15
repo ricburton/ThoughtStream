@@ -106,6 +106,13 @@ final class ConversationLayoutManager: NSLayoutManager {
             var line = NSRange()
             let fragment = lineFragmentRect(forGlyphAt: glyph, effectiveRange: &line)
             let characters = NSIntersectionRange(characterRange(forGlyphRange: line, actualGlyphRange: nil), range)
+            // Each image occupies a dedicated paragraph. Its baseline sits
+            // below the picture, so font ascenders alone would clip its top.
+            if characters.length > 0, storage.attribute(.attachment, at: characters.location, effectiveRange: nil) != nil {
+                top = min(top, fragment.minY)
+                bottom = max(bottom, fragment.maxY)
+                continue
+            }
             storage.enumerateAttribute(.font, in: characters) { value, run, _ in
                 let font = value as? NSFont ?? Typography.conversation
                 let index = self.glyphIndexForCharacter(at: run.location)

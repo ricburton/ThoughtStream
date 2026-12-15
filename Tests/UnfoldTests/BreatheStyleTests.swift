@@ -119,7 +119,7 @@ final class BreatheStyleTests: XCTestCase {
         store.flush()
         let workspace = WorkspaceWindow(restoredSessions: chats, stateStore: store)
         defer { workspace.stopAll(); workspace.window?.close() }
-        workspace.window?.setContentSize(NSSize(width: 1440, height: 900))
+        workspace.window?.setContentSize(NSSize(width: paneTestWindowWidth(atLeast: 1440), height: 900))
         workspace.window?.contentView?.layoutSubtreeIfNeeded()
         XCTAssertEqual(columns(workspace).count, 3)
 

@@ -13,7 +13,13 @@ enum QueueRetryPolicy {
 extension Session {
     /// Called before clearing the composer. Failure leaves its draft untouched.
     func enqueueChat(_ text: String, attachments: [ChatAttachment], settings: InferenceSettings) throws {
+        if provider == .ergo, !attachments.isEmpty {
+            throw CodexConnection.error("Amazon Ergo accepts text only. Remove the images or choose a model that supports them.")
+        }
         _ = try Self.messageInput(text, attachments: attachments)
+        if provider == .openrouter, settings.model.isEmpty {
+            throw CodexConnection.error("Choose an OpenRouter model from the model menu first.")
+        }
         // Restore the old feed before the new outbox record becomes visible.
         loadLocalHistory()
         let message = try outbox.enqueue(text: text, attachments: attachments, settings: settings, expectedTurn: turn)
@@ -50,7 +56,7 @@ extension Session {
     }
 
     /// Codex's socket and local models live on this Mac. Claude needs the Internet to reattach.
-    private var canConnectNow: Bool { ![.claude, .gemini, .grok].contains(provider) || queueConnectivity.isOnline }
+    private var canConnectNow: Bool { ![.claude, .gemini, .grok, .openrouter].contains(provider) || queueConnectivity.isOnline }
     /// A local model can answer with no Internet at all.
     private var canSendNow: Bool { !provider.needsInternet || queueConnectivity.isOnline }
 
@@ -118,7 +124,7 @@ extension Session {
         while let message = outbox.pending, queueConnection != nil, !Task.isCancelled {
             guard canSendNow, message.state != .blocked else { return }
             // A local model cannot be steered mid-turn; the message follows it.
-            if [.local, .gemini, .grok].contains(provider), turn != nil { return }
+            if [.local, .gemini, .grok, .openrouter].contains(provider), turn != nil { return }
             do {
                 if await wasQueuedSteerRejected(message) {
                     try Task.checkCancellation()
@@ -179,7 +185,7 @@ extension Session {
                     onStatus?("Message delivered; local receipt could not be saved: \(error.localizedDescription)")
                     return
                 }
-                if provider == .codex, MessageOutbox.isRetryableRejection(error) {
+                if [.codex, .ergo].contains(provider), MessageOutbox.isRetryableRejection(error) {
                     let rejectedMethod = (error as NSError).userInfo["CodexRequestMethod"] as? String ?? ""
                     let rejectedSubmission = current?.state == .submitting && ["turn/start", "turn/steer"].contains(rejectedMethod)
                     // A rejected reconnect or receipt lookup says nothing about
@@ -235,7 +241,7 @@ extension Session {
     /// either way changes the message; otherwise it keeps waiting.
     private func deliveryEvidence(for message: QueuedChat) async throws -> DeliveryEvidence {
         switch provider {
-        case .codex:
+        case .codex, .ergo:
             guard let baseline = message.baselineItems,
                   let receipt = Self.deliveryReceipt(for: message, baseline: Set(baseline), items: try await queuedRemoteItems()) else { return .unknown }
             return .delivered(receipt: receipt)
@@ -252,7 +258,7 @@ extension Session {
         case .local:
             // The request lived in this process; an interrupted one never finished.
             return .notDelivered
-        case .gemini, .grok:
+        case .gemini, .grok, .openrouter:
             // Missing CLI output is not proof a cloud request was rejected.
             return .unknown
         }
@@ -277,7 +283,7 @@ extension Session {
     /// whether this is the first retry of that message.
     func retryDroppedTurn(status: String, error: String?) -> Bool? {
         defer { resendCandidate = nil }
-        guard provider != .gemini && provider != .grok else { return nil }
+        guard provider != .gemini && provider != .grok && provider != .openrouter && provider != .ergo else { return nil }
         guard let candidate = resendCandidate, status == "failed", !turnHadActivity, let error,
               MessageOutbox.isTransientFailure(message: error) || (provider.needsInternet && queueConnectivity.isOffline) else { return nil }
         let attempts = max(1, outbox.messages.first { $0.id == candidate.id }?.attempts ?? candidate.attempts ?? 1)

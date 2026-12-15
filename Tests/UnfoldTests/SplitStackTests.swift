@@ -17,9 +17,7 @@ final class SplitStackTests: XCTestCase {
     private func dividers(_ workspace: WorkspaceWindow) -> [NSSplitView] {
         guard let root = workspace.window?.contentViewController else { return [] }
         func collect(_ controller: NSViewController) -> [NSSplitView] {
-            let own = (controller as? NSSplitViewController).flatMap { split in
-                split.splitViewItems.count == 2 && split.splitViewItems.allSatisfy { $0.viewController is PaneLayoutController } ? split.splitView : nil
-            }
+            let own = (controller as? PaneLayoutController)?.splitView
             return (own.map { [$0] } ?? []) + controller.children.flatMap(collect)
         }
         return collect(root)

@@ -121,6 +121,10 @@ final class ProjectHistory {
                         records[records.count - 1].isFinalResponse = true
                     }
                 case "plan": append(.prose, item["text"] as? String ?? "")
+                case "imageGeneration":
+                    if let image = NativeImageReference.generated(item) {
+                        append(.image, image.source)
+                    } else { append(.tool, Session.pretty(Session.redact(item))) }
                 case "reasoning": append(.reasoning, (item["summary"] as? [String] ?? []).joined(separator: "\n\n"))
                 case "commandExecution":
                     let exit = item["exitCode"] as? Int

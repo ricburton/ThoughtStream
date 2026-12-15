@@ -29,6 +29,10 @@ enum FeedHighlightIndex {
     }
 
     private static func indexedEntries(for record: StreamRecord, at index: Int) -> [FeedHighlight] {
+        if record.kind == StreamKind.image.rawValue {
+            // A generated image may carry megabytes of inline data.
+            return [FeedHighlight(record: index, kind: "Image", title: "Generated image", summary: "Preview", createdOutput: true)]
+        }
         if isProtocolChatter(record) { return [] }
         let prefix = String(record.text.prefix(2048))
         let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -184,10 +188,20 @@ final class FeedHighlightsView: NSView, NSTableViewDataSource, NSTableViewDelega
         scroll.contentView.layer?.cornerRadius = FeedOverviewRow.cornerRadius
         scroll.contentView.layer?.masksToBounds = true
         for child in [header, scroll] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
+        // NSSplitView may collapse the overview to a zero-sized frame in
+        // compact chats. Let the trailing and bottom insets yield in that case.
+        let trailing = [
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PaneSpacing.textInset),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PaneSpacing.textInset),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -PaneSpacing.textInset)
+        ]
+        for edge in trailing { edge.priority = .init(999) }
         NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PaneSpacing.textInset + FeedOverviewLayout.inset), header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PaneSpacing.textInset), header.topAnchor.constraint(equalTo: topAnchor, constant: 12), header.heightAnchor.constraint(equalToConstant: 22),
-            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: PaneSpacing.gap), scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PaneSpacing.textInset), scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PaneSpacing.textInset), scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -PaneSpacing.textInset)
-        ])
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PaneSpacing.textInset + FeedOverviewLayout.inset),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: 12), header.heightAnchor.constraint(equalToConstant: 22),
+            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: PaneSpacing.gap),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PaneSpacing.textInset)
+        ] + trailing)
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
     @objc private func interfaceStyleChanged() {

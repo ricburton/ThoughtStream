@@ -30,7 +30,7 @@ enum SessionInferenceHistory {
         guard data.range(of: Data("\"model\"".utf8)) != nil,
               let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
         let params: [String: Any]
-        if provider == .codex {
+        if provider == .codex || provider == .ergo {
             // Old resume requests used the global default, so they are not
             // evidence of the model the user actually chose for this chat.
             guard event["_direction"] as? String == "outgoing",

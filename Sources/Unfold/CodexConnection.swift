@@ -2,7 +2,7 @@ import AppKit
 
 @MainActor
 final class CodexConnection {
-    // API-key sessions use dedicated stdio processes with memory-only credentials.
+    // API-key sessions use dedicated stdio processes; Codex itself stores no credential.
     static var sessionAPIKey: String?
     enum AccountType: String { case chatGPT = "chatgpt", apiKey }
     nonisolated static let execAPIKeyVariable = "CODEX_API_KEY"
@@ -34,6 +34,7 @@ final class CodexConnection {
     var onDisconnect: (() -> Void)?
     var onNetworkActivity: () -> Void = { ConnectivityMonitor.shared.recordNetworkActivity() }
     private var configuringAPIKey = false
+    private var providerAPIKey: String?
     private var process: Process?
     private var persistentID: UUID?
     private var socket: LocalRuntimeSocket?
@@ -133,13 +134,37 @@ final class CodexConnection {
         }
     }
 
-    private func startStdio(executable: URL, directory: URL, ephemeral: Bool) async throws {
+    /// Amazon's supported Codex configuration uses a separate, durable home so
+    /// its threads and credentials never share the user's OpenAI configuration.
+    func startErgo(executable: URL, directory: URL, apiKey: String? = nil, runtimeRoot: URL? = nil) async throws {
+        guard process == nil, socket == nil else { return }
+        let key = try ErgoConnection.requireAPIKey(apiKey ?? ErgoConnection.sessionAPIKey)
+        let root = try ErgoConnection.prepareRuntime(at: runtimeRoot)
+        providerAPIKey = key
+        do {
+            // Initializing in the private home avoids loading project startup
+            // integrations with the credential. Thread requests supply the
+            // real project cwd after the pinned connection is verified.
+            try await startStdio(executable: executable, directory: root, ephemeral: true,
+                                 arguments: ErgoConnection.launchArguments,
+                                 environment: ErgoConnection.environment(key: key, runtimeRoot: root,
+                                                                          inheriting: ProcessInfo.processInfo.environment))
+            let response = try await request("config/read")
+            try ErgoConnection.validateConfiguration(response["config"] as? [String: Any] ?? [:])
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    private func startStdio(executable: URL, directory: URL, ephemeral: Bool,
+                            arguments: [String]? = nil, environment: [String: String]? = nil) async throws {
         let task = Process()
         task.executableURL = executable
         task.currentDirectoryURL = directory
-        task.arguments = Self.launchArguments(usingAPIKey: ephemeral)
+        task.arguments = arguments ?? Self.launchArguments(usingAPIKey: ephemeral)
         task.standardInput = input; task.standardOutput = output; task.standardError = errors
-        task.environment = Self.environment(usingAPIKey: ephemeral, inheriting: ProcessInfo.processInfo.environment)
+        task.environment = environment ?? Self.environment(usingAPIKey: ephemeral, inheriting: ProcessInfo.processInfo.environment)
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
@@ -232,11 +257,13 @@ final class CodexConnection {
             bytes.append(10); try input.fileHandleForWriting.write(contentsOf: bytes)
         }
         guard !configuringAPIKey else { return }
-        var event = message; event["_direction"] = "outgoing"; onEvent?(event)
+        var event = ProviderAPIKeyHTTP.redacting(message, key: providerAPIKey) as? [String: Any] ?? [:]
+        event["_direction"] = "outgoing"; onEvent?(event)
     }
     private func receive(_ data: Data) {
         for line in Self.completeLines(appending: data, to: &buffer) {
-            guard let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
+            guard let rawMessage = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                  let message = ProviderAPIKeyHTTP.redacting(rawMessage, key: providerAPIKey) as? [String: Any] else { continue }
             if ProviderNetworkActivity.codex(message) { onNetworkActivity() }
             if let id = message["id"] as? Int, message["method"] == nil, let callback = callbacks.removeValue(forKey: id) {
                 if let error = message["error"] as? [String: Any] {

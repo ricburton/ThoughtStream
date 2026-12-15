@@ -15,25 +15,15 @@ final class PaneCloseTransition: NSView {
         guard container.window?.isVisible == true,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return nil }
         let transition = PaneCloseTransition(frame: container.bounds)
+        // Include the neighboring viewport so a previously offscreen pane
+        // can slide in when the canvas shrinks or scroll position clamps.
+        let nearby = container.bounds.insetBy(dx: -container.bounds.width, dy: -container.bounds.height)
         for (id, pane) in panes {
             let rect = container.convert(pane.bounds, from: pane)
-            // Include the neighboring viewport so a previously offscreen pane
-            // can slide in when the canvas shrinks or scroll position clamps.
-            let nearby = container.bounds.insetBy(dx: -container.bounds.width, dy: -container.bounds.height)
             guard rect.intersects(nearby), rect.width > 0, rect.height > 0 else { continue }
-            let image: NSImage
-            let start: NSRect
-            if let existing = previous?.pictures[id] {
-                image = existing.currentImage
-                start = existing.layer?.presentation()?.frame ?? existing.frame
-            } else {
-                guard let bitmap = pane.bitmapImageRepForCachingDisplay(in: pane.bounds) else { continue }
-                pane.cacheDisplay(in: pane.bounds, to: bitmap)
-                image = NSImage(size: pane.bounds.size)
-                image.addRepresentation(bitmap)
-                start = rect
-            }
-            let picture = PaneTransitionPicture(frame: start, image: image)
+            let existing = previous?.pictures[id]
+            let start = existing?.layer?.presentation()?.frame ?? existing?.frame ?? rect
+            let picture = PaneTransitionPicture(frame: start, pane: pane, continuing: existing)
             transition.pictures[id] = picture
             transition.addSubview(picture)
         }
@@ -54,14 +44,10 @@ final class PaneCloseTransition: NSView {
     }
 
     func animate(closing id: UUID, to destinations: [UUID: NSRect],
-                 livePanes: [UUID: NSView] = [:],
                  completion: @escaping () -> Void) {
         self.completion = completion
         isAnimating = true
-        for (paneID, picture) in pictures where paneID != id {
-            if let pane = livePanes[paneID] { picture.prepareIncoming(pane) }
-        }
-        NSAnimationContext.runAnimationGroup({ context in
+        NSAnimationContext.runAnimationGroup { context in
             context.duration = Self.duration
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.7, 0.18, 1)
             for (paneID, picture) in pictures {
@@ -69,21 +55,16 @@ final class PaneCloseTransition: NSView {
                     picture.shrinkAway()
                 } else if let destination = destinations[paneID] {
                     picture.animator().frame = destination
-                    picture.blendIncoming()
                 } else {
                     picture.animator().alphaValue = 0
                 }
             }
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated { self?.revealLivePanes() }
-        })
-    }
-
-    private func revealLivePanes() {
-        guard isAnimating else { return }
-        // Briefly blend resized text into the fully laid-out live panes.
+        }
+        // As the slide settles, blend into the already reflowed live panes.
+        // This also clears the overlay on time when no surviving frame moved.
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.06
+            context.duration = Self.duration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.75, 0, 0.8, 0.15)
             self.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated { self?.cancel() }
@@ -101,50 +82,80 @@ final class PaneCloseTransition: NSView {
     }
 }
 
-/// Two unscaled images blend as the clipping rectangle changes size. Titles,
-/// messages and controls keep their proportions instead of stretching sideways.
+/// A clipped, unscaled copy of the already-displayed layers. Core Animation
+/// keeps the backing stores alive while the live panes move and redraw.
 @MainActor
 final class PaneTransitionPicture: NSView {
-    private let outgoing = NSImageView()
-    private var incoming: NSImageView?
-    var currentImage: NSImage { incoming?.image ?? outgoing.image! }
+    private let content: CALayer
 
-    init(frame: NSRect, image: NSImage) {
+    init(frame: NSRect, pane: NSView, continuing previous: PaneTransitionPicture?) {
+        if let previous {
+            content = previous.content
+            content.removeFromSuperlayer()
+        } else if let layer = pane.layer {
+            content = Self.copyLayer(layer)
+        } else {
+            // Plain non-layer-backed views have no backing stores to retain.
+            let fallback = CALayer()
+            fallback.frame = pane.bounds
+            if let bitmap = pane.bitmapImageRepForCachingDisplay(in: pane.bounds) {
+                pane.cacheDisplay(in: pane.bounds, to: bitmap)
+                fallback.contents = bitmap.cgImage
+            }
+            content = fallback
+        }
         super.init(frame: frame)
         wantsLayer = true
         layer?.cornerRadius = InterfaceStyle.hasRoundedPanes ? PaneSurface.radius : 0
         layer?.masksToBounds = true
+        layer?.backgroundColor = FeedPalette.canvas.cgColor
         setAccessibilityElement(false)
-        configure(outgoing, image: image)
+        content.frame.origin = NSPoint(x: 0, y: bounds.height - content.bounds.height)
+        content.autoresizingMask = [.layerMinYMargin]
+        layer?.addSublayer(content)
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
 
-    private func configure(_ picture: NSImageView, image: NSImage) {
-        picture.frame = bounds
-        picture.autoresizingMask = [.width, .height]
-        picture.image = image
-        picture.imageScaling = .scaleNone
-        picture.imageAlignment = .alignTopLeft
-        picture.wantsLayer = true
-        picture.setAccessibilityElement(false)
-        addSubview(picture)
-    }
-
-    func prepareIncoming(_ pane: NSView) {
-        guard let bitmap = pane.bitmapImageRepForCachingDisplay(in: pane.bounds) else { return }
-        pane.cacheDisplay(in: pane.bounds, to: bitmap)
-        let image = NSImage(size: pane.bounds.size)
-        image.addRepresentation(bitmap)
-        let picture = NSImageView()
-        configure(picture, image: image)
-        picture.alphaValue = 0
-        incoming = picture
-    }
-
-    func blendIncoming() {
-        guard let incoming else { return }
-        outgoing.animator().alphaValue = 0
-        incoming.animator().alphaValue = 1
+    // Do not retain an AppKit delegate, its views or any active animations.
+    private static func copyLayer(_ layer: CALayer) -> CALayer {
+        let result: CALayer
+        if let gradient = layer as? CAGradientLayer {
+            let copy = CAGradientLayer()
+            copy.colors = gradient.colors
+            copy.startPoint = gradient.startPoint
+            copy.endPoint = gradient.endPoint
+            copy.locations = gradient.locations
+            result = copy
+        } else if let shape = layer as? CAShapeLayer {
+            let copy = CAShapeLayer()
+            copy.path = shape.path
+            copy.fillColor = shape.fillColor
+            copy.strokeColor = shape.strokeColor
+            copy.lineWidth = shape.lineWidth
+            result = copy
+        } else { result = CALayer() }
+        result.contents = layer.contents
+        result.contentsScale = layer.contentsScale
+        result.contentsRect = layer.contentsRect
+        result.contentsGravity = layer.contentsGravity
+        result.contentsCenter = layer.contentsCenter
+        result.backgroundColor = layer.backgroundColor
+        result.isGeometryFlipped = layer.isGeometryFlipped
+        result.opacity = layer.opacity
+        result.transform = layer.transform
+        result.anchorPoint = layer.anchorPoint
+        result.bounds = layer.bounds
+        result.position = layer.position
+        result.masksToBounds = layer.masksToBounds
+        result.mask = layer.mask.map(copyLayer)
+        result.cornerRadius = layer.cornerRadius
+        result.cornerCurve = layer.cornerCurve
+        result.borderColor = layer.borderColor
+        result.borderWidth = layer.borderWidth
+        for child in layer.sublayers ?? [] where !child.isHidden && child.opacity > 0 {
+            result.addSublayer(copyLayer(child))
+        }
+        return result
     }
 
     func shrinkAway() {

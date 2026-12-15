@@ -10,7 +10,7 @@ final class APIKeySettingsTests: XCTestCase {
             submissions.append((provider, key))
             return "Fixture connection accepted"
         }
-        XCTAssertEqual(controls.count, 4)
+        XCTAssertEqual(controls.count, AccountProvider.allCases.count)
         for control in controls {
             control.keyField.stringValue = "synthetic-\(control.provider.title)"
             control.connectKey.performClick(nil)
@@ -37,7 +37,7 @@ final class APIKeySettingsTests: XCTestCase {
         navigation.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
         settings.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification, object: navigation))
         content.layoutSubtreeIfNeeded()
-        XCTAssertEqual(descendants(content).compactMap { $0 as? NSSecureTextField }.count, 4)
+        XCTAssertEqual(descendants(content).compactMap { $0 as? NSSecureTextField }.count, AccountProvider.allCases.count)
         try capture(content, path: "/tmp/thoughtstream-api-accounts.png")
 
         navigation.selectRowIndexes(IndexSet(integer: 2), byExtendingSelection: false)

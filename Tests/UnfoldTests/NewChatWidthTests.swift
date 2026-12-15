@@ -38,9 +38,7 @@ final class NewChatWidthTests: XCTestCase {
         window.setContentSize(NSSize(width: 1800, height: 1000))
         window.contentView?.layoutSubtreeIfNeeded()
         let canvas = try XCTUnwrap(window.contentViewController.map(descendants)?.compactMap { $0 as? PaneCanvasController }.first)
-        let split = try XCTUnwrap(window.contentViewController.map(descendants)?.compactMap { $0 as? NSSplitViewController }.first {
-            $0.splitViewItems.allSatisfy { $0.viewController is PaneLayoutController }
-        }?.splitView)
+        let split = try XCTUnwrap(canvas.layout?.splitView)
         split.setPosition(try XCTUnwrap(split.subviews.first).frame.width + 180, ofDividerAt: 0)
         window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertTrue(canvas.hasCustomSizing)

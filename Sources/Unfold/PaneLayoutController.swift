@@ -4,9 +4,8 @@ import AppKit
 /// is tracked in the whole row/column's coordinates, not a moving nested pair.
 @MainActor
 private final class PaneSplitView: NSSplitView {
-    var positionRequested: ((CGFloat) -> Void)?
-    var beginDrag: ((NSPoint) -> ((NSPoint) -> Void)?)?
-    private var arranging = false
+    var positionRequested: ((Int, CGFloat) -> Void)?
+    var beginDrag: ((Int, NSPoint) -> ((NSPoint) -> Void)?)?
 
     override var dividerColor: NSColor {
         InterfaceStyle.hasRoundedPanes ? FeedPalette.backdrop : super.dividerColor
@@ -17,68 +16,64 @@ private final class PaneSplitView: NSSplitView {
         guard InterfaceStyle.hasRoundedPanes else { super.drawDivider(in: rect); return }
         FeedPalette.backdrop.setFill(); rect.fill()
     }
-    private var dividerHitRect: NSRect {
-        // AppKit may append a private divider/accessibility view after the two
-        // arranged panes. It must not disable our mouse tracking.
-        guard let first = subviews.first, subviews.count >= 2 else { return .zero }
+    private func dividerHitRect(after pane: NSView) -> NSRect {
         if isVertical {
-            return NSRect(x: first.frame.maxX - 3, y: 0, width: dividerThickness + 6, height: bounds.height)
+            return NSRect(x: pane.frame.maxX - 3, y: 0, width: dividerThickness + 6, height: bounds.height)
         }
-        let y = isFlipped ? first.frame.maxY : first.frame.minY - dividerThickness
+        let y = isFlipped ? pane.frame.maxY : pane.frame.minY - dividerThickness
         return NSRect(x: 0, y: y - 3, width: bounds.width, height: dividerThickness + 6)
     }
+    private func dividerIndex(at point: NSPoint) -> Int? {
+        let panes = arrangedSubviews
+        let position = isVertical ? point.x : (isFlipped ? point.y : -point.y)
+        var low = 0, high = panes.count - 1
+        while low < high {
+            let index = low + (high - low) / 2
+            let hit = dividerHitRect(after: panes[index])
+            if hit.contains(point) { return index }
+            let start = isVertical ? hit.minX : (isFlipped ? hit.minY : -hit.maxY)
+            if position < start { high = index } else { low = index + 1 }
+        }
+        return nil
+    }
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let local = convert(point, from: superview)
-        if !isHidden, dividerHitRect.contains(local) { return self }
+        if !isHidden, dividerIndex(at: convert(point, from: superview)) != nil { return self }
         return super.hitTest(point)
     }
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(dividerHitRect, cursor: isVertical ? .resizeLeftRight : .resizeUpDown)
+        let visible = visibleRect
+        for pane in arrangedSubviews.dropLast() {
+            let rect = dividerHitRect(after: pane)
+            if rect.intersects(visible) {
+                addCursorRect(rect, cursor: isVertical ? .resizeLeftRight : .resizeUpDown)
+            }
+        }
     }
     override func mouseDown(with event: NSEvent) {
-        guard dividerHitRect.contains(convert(event.locationInWindow, from: nil)),
-              let window, let update = beginDrag?(event.locationInWindow) else {
+        guard let index = dividerIndex(at: convert(event.locationInWindow, from: nil)),
+              let window, let update = beginDrag?(index, event.locationInWindow) else {
             super.mouseDown(with: event); return
         }
+        var previous = event.locationInWindow
         while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
-            update(next.locationInWindow)
+            if next.locationInWindow != previous { update(next.locationInWindow) }
+            previous = next.locationInWindow
             if next.type == .leftMouseUp { break }
         }
     }
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        guard !bounds.isEmpty else { return }
+        super.resizeSubviews(withOldSize: oldSize)
+    }
     override func setPosition(_ position: CGFloat, ofDividerAt dividerIndex: Int) {
-        if !arranging, dividerIndex == 0, let positionRequested {
-            positionRequested(position)
+        if let positionRequested {
+            positionRequested(dividerIndex, position)
         } else {
             super.setPosition(position, ofDividerAt: dividerIndex)
         }
     }
-    func placeDivider(_ position: CGFloat) {
-        arranging = true
-        defer { arranging = false }
-        super.setPosition(position, ofDividerAt: 0)
-        window?.invalidateCursorRects(for: self)
-    }
-    override func resizeSubviews(withOldSize oldSize: NSSize) {
-        let wasArranging = arranging
-        arranging = true
-        defer { arranging = wasArranging }
-        super.resizeSubviews(withOldSize: oldSize)
-    }
-}
 
-@MainActor
-private final class PaneLayoutFrameView: NSView {
-    var didLayout: (() -> Void)?
-    override func setFrameSize(_ newSize: NSSize) {
-        guard newSize != frame.size else { return }
-        super.setFrameSize(newSize)
-        needsLayout = true
-    }
-    override func layout() {
-        super.layout()
-        didLayout?()
-    }
 }
 
 /// Allocate space proportionally, fixing panes at their minimum only as needed.
@@ -103,30 +98,33 @@ enum PaneSizing {
                 break
             }
             for index in fixed { result[index] = minima[index]; remaining -= minima[index] }
-            pending.removeAll { fixed.contains($0) }
+            let fixedIndices = Set(fixed)
+            pending.removeAll { fixedIndices.contains($0) }
         }
         return result
     }
 }
 
-/// A binary split tree. Each leaf retains its own tab strip, feed and composer.
-/// Consecutive splits on one axis behave as a single row or column of lanes.
+/// One native split per row or stack, regardless of how the persisted binary
+/// tree was grouped. A divider drag then runs one layout pass for the row.
 @MainActor
-final class PaneLayoutController: NSViewController {
+final class PaneLayoutController: NSViewController, NSSplitViewDelegate {
     private let model: PaneLayout
-    private var split: NSSplitViewController?
+    private var split: PaneSplitView?
+    var splitView: NSSplitView? { split }
     private var branches: [PaneLayoutController] = []
     private weak var layoutParent: PaneLayoutController?
-    private var fraction: Double = 0.5
     private var laneWeights: [CGFloat]?
-    private var firstExtent: NSLayoutConstraint?
     private let resized: () -> Void
     private var arranging = false
     private var lastSize = NSSize.zero
     /// A pane's column joins its host when the host first comes on screen. A
     /// project with dozens of panes then lays out only the few being looked at.
     private(set) var isMounted = false
-    /// Root only: nothing is left to mount, so scrolling need not look again.
+    /// Panes just outside the viewport can remain attached for a quick
+    /// reverse scroll without rewrapping their text on every resize.
+    private var needsVisibleFit = false
+    /// Root only: nothing is left to mount or fit on scroll.
     private var everyPaneMounted = false
     /// Root only: hold columns back while a caller is still positioning the tree.
     var mountsVisiblePanes = true
@@ -146,33 +144,43 @@ final class PaneLayoutController: NSViewController {
     var columnFillWidth: (() -> CGFloat)?
     var beginManualResize: (() -> Void)?
 
-    init(layout: PaneLayout, columns: [UUID: ChatColumn], configureHost: (TabSplitHostView, ChatColumn) -> Void,
-         resized: @escaping () -> Void) {
+    convenience init(layout: PaneLayout, columns: [UUID: ChatColumn], configureHost: (TabSplitHostView, ChatColumn) -> Void,
+                     resized: @escaping () -> Void) {
+        self.init(layout: layout, columns: columns, root: true, configureHost: configureHost, resized: resized)
+    }
+
+    private init(layout: PaneLayout, columns: [UUID: ChatColumn], root: Bool,
+                 configureHost: (TabSplitHostView, ChatColumn) -> Void, resized: @escaping () -> Void) {
         model = layout
         self.resized = resized
         super.init(nibName: nil, bundle: nil)
         switch layout {
+        case .pane where root:
+            // One chat still has a row. Opening a second chat or dismissing
+            // it keeps the original editor and transcript in the window.
+            buildSplit(vertical: true)
+            attach(PaneLayoutController(layout: layout, columns: columns, root: false,
+                                        configureHost: configureHost, resized: resized))
         case .pane(let id):
             let host = TabSplitHostView()
             view = host
             guard let column = columns[id] else { return }
             configureHost(host, column)
             column.removeFromParent()
-            column.view.removeFromSuperview()
+            if column.isViewLoaded { column.view.removeFromSuperview() }
             addChild(column)
             // The split tree owns host geometry. Keep the expensive column's
             // frame independent until that geometry has settled for this pass.
+            host.clipsToBounds = true
             host.autoresizesSubviews = false
             host.onLayout = { [weak self] in self?.resizeIfNeeded() }
-            column.view.translatesAutoresizingMaskIntoConstraints = true
-            column.view.autoresizingMask = []
-        case .split(let vertical, let value, let first, let second):
-            buildSplit(vertical: vertical, fraction: value)
-            for child in [first, second] {
-                attach(PaneLayoutController(layout: child, columns: columns, configureHost: configureHost, resized: resized))
+        case .split(let vertical, _, _, _):
+            buildSplit(vertical: vertical)
+            layout.forEachLane(vertical: vertical, extent: 0) { child, _ in
+                attach(PaneLayoutController(layout: child, columns: columns, root: false,
+                                            configureHost: configureHost, resized: resized))
             }
         }
-        applyInterfaceStyle()
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
 
@@ -181,39 +189,49 @@ final class PaneLayoutController: NSViewController {
         model = .split(vertical: vertical, fraction: 0.5, first: existing[0].model, second: existing[1].model)
         self.resized = resized
         super.init(nibName: nil, bundle: nil)
-        buildSplit(vertical: vertical, fraction: 0.5)
-        existing.forEach(attach)
-        applyInterfaceStyle()
+        buildSplit(vertical: vertical)
+        existing.forEach { attach($0) }
     }
 
-    private func buildSplit(vertical: Bool, fraction value: Double) {
-        fraction = value.isFinite ? min(1, max(0, value)) : 0.5
-        let controller = NSSplitViewController()
-        let splitView = PaneSplitView()
-        controller.splitView = splitView
-        splitView.isVertical = vertical
-        splitView.dividerStyle = .thin
-        split = controller
-        let frameView = PaneLayoutFrameView()
-        view = frameView
-        frameView.didLayout = { [weak self] in self?.resizeIfNeeded() }
-        addChild(controller)
-        controller.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(controller.view)
-        NSLayoutConstraint.activate([
-            controller.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            controller.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            controller.view.topAnchor.constraint(equalTo: view.topAnchor),
-            controller.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ])
-        splitView.positionRequested = { [weak self] position in self?.moveDivider(to: position) }
-        splitView.beginDrag = { [weak self] point in self?.beginDividerDrag(at: point) }
+    private func buildSplit(vertical: Bool) {
+        let split = PaneSplitView()
+        split.isVertical = vertical
+        split.dividerStyle = .thin
+        split.arrangesAllSubviews = false
+        self.split = split
+        view = split
+        split.delegate = self
+        split.positionRequested = { [weak self] index, position in self?.moveDivider(index, to: position) }
+        split.beginDrag = { [weak self] index, point in self?.beginDividerDrag(index, at: point) }
     }
 
-    private func attach(_ branch: PaneLayoutController) {
+    func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+        // AppKit also asks while the split is being assembled, before a
+        // viewport or a complete set of arranged views exists.
+        guard !splitView.bounds.isEmpty, extent > dividers,
+              splitView.arrangedSubviews.count == branches.count,
+              laneWeights == nil || laneWeights?.count == branches.count else {
+            splitView.adjustSubviews()
+            return
+        }
+        layoutTree(size: splitView.bounds.size, recursive: false)
+        splitView.needsLayout = true
+    }
+
+    private func attach(_ branch: PaneLayoutController, at position: Int? = nil) {
+        let index = position ?? branches.count
         branch.layoutParent = self
-        branches.append(branch)
-        split?.addSplitViewItem(NSSplitViewItem(viewController: branch))
+        branches.insert(branch, at: index)
+        insertChild(branch, at: index)
+        split?.insertArrangedSubview(branch.view, at: index)
+    }
+
+    private func detach(at index: Int) {
+        let branch = branches.remove(at: index)
+        split?.removeArrangedSubview(branch.view)
+        branch.view.removeFromSuperview()
+        branch.removeFromParent()
+        branch.layoutParent = nil
     }
 
     private func leaf(_ id: UUID) -> PaneLayoutController? {
@@ -225,25 +243,65 @@ final class PaneLayoutController: NSViewController {
         return nil
     }
 
-    /// Add a pane beside an existing one without rebuilding the tree. Every
-    /// other pane keeps its views and its layout, so this stays quick however
-    /// many panes there are. Returns false when the tree must be rebuilt
-    /// instead (the target is the only pane). Follow with `balance()` or restore
-    /// captured widths when the user has sized the workspace themselves.
+    /// Insert without disturbing existing hosts, controllers and dividers.
     func insertPane(_ column: ChatColumn, beside target: UUID, vertical: Bool, leading: Bool,
                     configureHost: (TabSplitHostView, ChatColumn) -> Void) -> Bool {
-        guard layoutParent == nil, let existing = leaf(target), let parent = existing.layoutParent,
-              let index = parent.branches.firstIndex(where: { $0 === existing }), let container = parent.split,
-              container.splitViewItems.indices.contains(index) else { return false }
-        let added = PaneLayoutController(layout: .pane(column.columnID), columns: [column.columnID: column],
+        guard let existing = leaf(target), existing.layoutParent != nil else { return false }
+        let added = PaneLayoutController(layout: .pane(column.columnID), columns: [column.columnID: column], root: false,
                                          configureHost: configureHost, resized: resized)
-        container.removeSplitViewItem(container.splitViewItems[index])
-        let node = PaneLayoutController(vertical: vertical, branches: leading ? [added, existing] : [existing, added], resized: resized)
-        node.layoutParent = parent
-        parent.branches[index] = node
-        container.insertSplitViewItem(NSSplitViewItem(viewController: node), at: index)
+        return insert(added, beside: existing, vertical: vertical, leading: leading)
+    }
+
+    private func insert(_ added: PaneLayoutController, beside existing: PaneLayoutController,
+                        vertical: Bool, leading: Bool) -> Bool {
+        guard let parent = existing.layoutParent,
+              let index = parent.branches.firstIndex(of: existing) else { return false }
+        if parent.branches.count == 1, parent.axis != vertical {
+            parent.split?.isVertical = vertical
+            parent.laneWeights = [1]
+        }
+        if parent.axis == vertical {
+            let slot = leading ? index : index + 1
+            if let weight = parent.laneWeights?[index] {
+                parent.laneWeights?[index] = weight / 2
+                parent.laneWeights?.insert(weight / 2, at: slot)
+            }
+            parent.attach(added, at: slot)
+        } else {
+            parent.detach(at: index)
+            let node = PaneLayoutController(vertical: vertical, branches: leading ? [added, existing] : [existing, added], resized: resized)
+            parent.attach(node, at: index)
+        }
         everyPaneMounted = false
-        equalizeWeights()
+        return true
+    }
+
+    /// Keep the same hosts even when a drag changes a row into a stack.
+    /// Within a row or stack the dragged chat takes its width or height along.
+    func movePane(_ id: UUID, beside target: UUID, vertical: Bool, leading: Bool) -> Bool {
+        guard id != target, let item = leaf(id), let parent = item.layoutParent, let split = parent.split,
+              let anchor = leaf(target), let from = parent.branches.firstIndex(of: item) else { return false }
+        if parent === self, parent.branches.count == 2, anchor.layoutParent === parent, axis != vertical {
+            split.isVertical = vertical
+            laneWeights = [1, 1]
+        }
+        guard parent.axis == vertical, let to = parent.branches.firstIndex(of: anchor) else {
+            guard removePane(id) else { return false }
+            return insert(item, beside: anchor, vertical: vertical, leading: leading)
+        }
+        let slot = to + (leading ? 0 : 1) - (from < to ? 1 : 0)
+        guard from != slot else { return true }
+        if let weight = parent.laneWeights?.remove(at: from) {
+            parent.laneWeights?.insert(weight, at: slot)
+        }
+        // Rearrange the native panes without cycling the text views through
+        // viewDidMoveToWindow or resigning the editor's first responder.
+        split.removeArrangedSubview(item.view)
+        parent.branches.remove(at: from)
+        parent.branches.insert(item, at: slot)
+        item.removeFromParent()
+        parent.insertChild(item, at: slot)
+        split.insertArrangedSubview(item.view, at: slot)
         return true
     }
 
@@ -261,7 +319,7 @@ final class PaneLayoutController: NSViewController {
         var mounted = false, waiting = false
         func visit(_ node: PaneLayoutController) {
             guard node.split == nil else { node.branches.forEach(visit); return }
-            if node.isMounted || !(node.children.first is ChatColumn) { return }
+            if node.isMounted && !node.needsVisibleFit || !(node.children.first is ChatColumn) { return }
             // Without a clipping ancestor every sized host counts as visible.
             if !node.view.visibleRect.isEmpty { mounted = node.mount() || mounted } else { waiting = true }
         }
@@ -270,11 +328,38 @@ final class PaneLayoutController: NSViewController {
         return mounted
     }
 
+    /// Keep a margin for reversing a scroll. Beyond it, a previously visited
+    /// pane need not participate in window layout until it returns.
+    func parkDistantPanes(_ park: (ChatColumn) -> Bool) {
+        let visible = view.visibleRect
+        guard !visible.isEmpty, view.bounds.width > 2 * visible.width || view.bounds.height > 2 * visible.height else { return }
+        let nearby = visible.insetBy(dx: -visible.width / 4, dy: -visible.height / 4)
+        func visit(_ node: PaneLayoutController) {
+            guard node.split == nil else { node.branches.forEach(visit); return }
+            guard node.isMounted, let column = node.children.first as? ChatColumn,
+                  !nearby.intersects(view.convert(node.view.bounds, from: node.view)),
+                  park(column) else { return }
+            column.view.removeFromSuperview()
+            node.isMounted = false
+            everyPaneMounted = false
+        }
+        visit(self)
+    }
+
     private func mount() -> Bool {
-        guard split == nil, !isMounted, let column = children.first as? ChatColumn else { return false }
+        guard split == nil, let column = children.first as? ChatColumn else { return false }
+        if isMounted {
+            guard needsVisibleFit else { return false }
+            fitPaneContents(force: true)
+            return true
+        }
         isMounted = true
+        // Give the deferred column a real size before creating its Auto
+        // Layout hierarchy so it never tries to render at zero width.
+        fitPaneContents(force: true)
+        column.view.translatesAutoresizingMaskIntoConstraints = true
+        column.view.autoresizingMask = []
         view.addSubview(column.view, positioned: .below, relativeTo: nil)
-        fitPaneContents()
         return true
     }
 
@@ -286,8 +371,8 @@ final class PaneLayoutController: NSViewController {
         func measure(_ node: PaneLayoutController) -> CGFloat {
             let width: CGFloat
             if let vertical = node.axis {
-                let first = measure(node.branches[0]), second = measure(node.branches[1])
-                width = vertical ? first + node.divider + second : max(first, second)
+                let children = node.branches.map(measure)
+                width = vertical ? children.reduce(node.dividers, +) : children.max() ?? 0
             } else if case .pane(let id) = node.model {
                 width = widths[id] ?? node.view.bounds.width
             } else { width = node.view.bounds.width }
@@ -297,7 +382,7 @@ final class PaneLayoutController: NSViewController {
         let required = measure(self)
         func apply(_ node: PaneLayoutController) {
             if node.axis == true {
-                node.laneWeights = node.lanes(along: true).map { measured[ObjectIdentifier($0)]! }
+                node.laneWeights = node.branches.map { measured[ObjectIdentifier($0)]! }
             }
             node.branches.forEach(apply)
         }
@@ -305,47 +390,93 @@ final class PaneLayoutController: NSViewController {
         return required
     }
 
-    /// Remove a pane in place; its sibling takes over their shared space.
-    /// Returns false when the tree must be rebuilt (the pane's parent is the root).
+    /// Remove a lane without rebuilding unrelated rows or detaching their
+    /// editors. When a split disappears, merge adjacent runs on the same axis.
     func removePane(_ id: UUID) -> Bool {
-        guard layoutParent == nil, let closing = leaf(id), let parent = closing.layoutParent, let grand = parent.layoutParent,
-              let index = parent.branches.firstIndex(where: { $0 === closing }),
-              let slot = grand.branches.firstIndex(where: { $0 === parent }),
-              let outer = grand.split, let inner = parent.split,
-              inner.splitViewItems.count == 2, outer.splitViewItems.indices.contains(slot) else { return false }
+        guard let closing = leaf(id), let parent = closing.layoutParent, parent.branches.count > 1,
+              let index = parent.branches.firstIndex(of: closing) else { return false }
+        if parent.branches.count > 2 {
+            parent.detach(at: index)
+            parent.laneWeights?.remove(at: index)
+            return true
+        }
         let survivor = parent.branches[1 - index]
-        inner.removeSplitViewItem(inner.splitViewItems[1 - index])
-        outer.removeSplitViewItem(outer.splitViewItems[slot])
-        survivor.layoutParent = grand
-        grand.branches[slot] = survivor
-        outer.insertSplitViewItem(NSSplitViewItem(viewController: survivor), at: slot)
-        equalizeWeights()
+        if parent === self {
+            if let vertical = survivor.axis {
+                // The surviving row or stack becomes the root. Keep the
+                // canvas, its callbacks, and every existing column host.
+                let weights = survivor.weights(for: survivor.extent, vertical: vertical)
+                parent.detach(at: index)
+                parent.detach(at: 0)
+                split?.isVertical = vertical
+                takeBranches(from: survivor, at: 0)
+                laneWeights = weights
+            } else {
+                parent.detach(at: index)
+                parent.laneWeights = [1]
+            }
+            return true
+        }
+        guard let grand = parent.layoutParent, let vertical = grand.axis,
+              let slot = grand.branches.firstIndex(of: parent) else { return false }
+        parent.detach(at: index)
+        parent.detach(at: 0)
+        if survivor.axis == vertical {
+            // Split the old slot's share between its surviving children,
+            // allowing for the dividers that now belong to this split.
+            var lengths = grand.requestedLengths(vertical: vertical)
+            let shares = survivor.requestedLengths(vertical: vertical, extent: lengths[slot])
+            lengths.replaceSubrange(slot...slot, with: shares)
+            grand.detach(at: slot)
+            grand.takeBranches(from: survivor, at: slot)
+            grand.laneWeights = lengths
+        } else {
+            grand.detach(at: slot)
+            grand.attach(survivor, at: slot)
+        }
         return true
     }
 
+    private func takeBranches(from source: PaneLayoutController, at slot: Int) {
+        let children = source.branches
+        for index in children.indices.reversed() { source.detach(at: index) }
+        for (offset, child) in children.enumerated() { attach(child, at: slot + offset) }
+    }
+
     private var root: PaneLayoutController { layoutParent?.root ?? self }
-    private var axis: Bool? { split?.splitView.isVertical }
+    private var axis: Bool? { split?.isVertical }
     private var extent: CGFloat {
         guard let split else { return 0 }
-        return split.splitView.isVertical ? split.splitView.bounds.width : split.splitView.bounds.height
+        return split.isVertical ? split.bounds.width : split.bounds.height
     }
-    private var divider: CGFloat { split?.splitView.dividerThickness ?? 1 }
+    private var divider: CGFloat { split?.dividerThickness ?? 1 }
+    private var dividers: CGFloat { CGFloat(branches.count - 1) * divider }
     var minimumSize: NSSize {
         minimumSize(paneMinimum: root.paneMinimum)
     }
     func minimumSize(paneMinimum: NSSize?) -> NSSize {
         if let vertical = axis {
-            let a = branches[0].minimumSize(paneMinimum: paneMinimum)
-            let b = branches[1].minimumSize(paneMinimum: paneMinimum)
-            return vertical ? NSSize(width: a.width + b.width + divider, height: max(a.height, b.height))
-                : NSSize(width: max(a.width, b.width), height: a.height + b.height + divider)
+            var size = vertical ? NSSize(width: dividers, height: 0) : NSSize(width: 0, height: dividers)
+            for branch in branches {
+                let child = branch.minimumSize(paneMinimum: paneMinimum)
+                if vertical {
+                    size.width += child.width
+                    size.height = max(size.height, child.height)
+                } else {
+                    size.height += child.height
+                    size.width = max(size.width, child.width)
+                }
+            }
+            return size
         }
         let inset = InterfaceStyle.hasRoundedPanes ? 2 * PaneSurface.inset : 0
         if let minimum = paneMinimum {
             // Panes compact their own chrome and text to fit this floor.
             return NSSize(width: minimum.width + inset, height: minimum.height + inset)
         }
-        let fitting = children.first?.view.fittingSize ?? .zero
+        let column = children.first as? ChatColumn
+        let fitting = column?.transcriptDeferred == true && column?.isViewLoaded == false
+            ? NSSize.zero : column?.view.fittingSize ?? .zero
         return NSSize(width: max(PaneLayout.minimumPaneSize.width, ceil(fitting.width)) + inset,
                       height: max(PaneLayout.minimumPaneSize.height, ceil(fitting.height)) + inset)
     }
@@ -364,7 +495,6 @@ final class PaneLayoutController: NSViewController {
     func applyInterfaceStyle() {
         if split == nil { fitPaneContents() }
         view.needsDisplay = true
-        split?.splitView.needsDisplay = true
         branches.forEach { $0.applyInterfaceStyle() }
     }
 
@@ -377,13 +507,7 @@ final class PaneLayoutController: NSViewController {
         // Resize observers can synchronously post another window resize. Keep
         // the guard through that callback, not just through the divider layout.
         defer { owner.arranging = false }
-        // Hosts may pass through several intermediate sizes while nested
-        // dividers settle. Their columns keep their previous frames throughout.
-        owner.view.layoutSubtreeIfNeeded()
-        owner.layoutTree()
-        // The last nested divider may leave its first host waiting for a
-        // frame update. Flush host geometry before applying column frames.
-        owner.view.layoutSubtreeIfNeeded()
+        owner.layoutTree(size: owner.view.bounds.size)
         owner.mountVisiblePanes()
         owner.fitPaneContents()
         owner.view.layoutSubtreeIfNeeded()
@@ -392,15 +516,21 @@ final class PaneLayoutController: NSViewController {
         owner.resized()
     }
 
-    private func fitPaneContents() {
+    private func fitPaneContents(force: Bool = false) {
         if split == nil, let column = children.first as? ChatColumn,
            view.bounds.width > 0, view.bounds.height > 0 {
+            if !force, isMounted, !column.isActivePane, !column.transcriptDeferred,
+               column.session != nil, view.visibleRect.isEmpty {
+                needsVisibleFit = true
+                root.everyPaneMounted = false
+                return
+            }
+            needsVisibleFit = false
             let inset = InterfaceStyle.hasRoundedPanes ? PaneSurface.inset : 0
             let frame = NSRect(x: inset, y: inset,
                                width: max(0, view.bounds.width - 2 * inset),
                                height: max(0, view.bounds.height - 2 * inset))
-            column.setDensity(PaneDensity.resolve(size: frame.size, current: column.density))
-            if column.view.frame != frame { column.view.frame = frame }
+            column.fitInHost(frame, mounted: isMounted)
         }
         branches.forEach { $0.fitPaneContents() }
     }
@@ -408,103 +538,79 @@ final class PaneLayoutController: NSViewController {
     /// False until the tree has been laid out for its current size at least once.
     var isArranged: Bool { root.lastSize == root.view.bounds.size && root.lastSize != .zero }
 
-    private func lanes(along vertical: Bool) -> [PaneLayoutController] {
-        guard axis == vertical else { return [self] }
-        return branches.flatMap { $0.lanes(along: vertical) }
+    private func weights(for extent: CGFloat, vertical: Bool) -> [CGFloat] {
+        if let laneWeights, laneWeights.count == branches.count { return laneWeights }
+        var lengths: [CGFloat] = []
+        model.forEachLane(vertical: vertical, extent: extent, divider: divider) { _, length in lengths.append(length) }
+        return lengths.count == branches.count ? lengths : Array(repeating: 1, count: branches.count)
     }
-    private var run: PaneLayoutController {
-        guard let layoutParent, layoutParent.axis == axis else { return self }
-        return layoutParent.run
-    }
-    private func boundaryIndex(of node: PaneLayoutController) -> Int? {
-        if self === node { return branches[0].lanes(along: axis!).count }
-        guard axis == node.axis else { return nil }
-        if let index = branches[0].boundaryIndex(of: node) { return index }
-        if let index = branches[1].boundaryIndex(of: node) {
-            return branches[0].lanes(along: axis!).count + index
+
+    private func layoutTree(size: NSSize, recursive: Bool = true) {
+        guard let vertical = axis, !branches.isEmpty else { return }
+        let extent = vertical ? size.width : size.height
+        let weights = weights(for: extent, vertical: vertical)
+        if extent > dividers { laneWeights = weights }
+        let minima = branches.map { vertical ? $0.minimumSize.width : $0.minimumSize.height }
+        let lengths = PaneSizing.shares(total: extent - dividers, weights: weights, minima: minima)
+        // Round cumulative edges, never individual widths. This prevents
+        // rounding drift across long rows and keeps the final edge flush.
+        let scale = view.window?.backingScaleFactor ?? 1
+        func align(_ position: CGFloat) -> CGFloat { (position * scale).rounded() / scale }
+        var start: CGFloat = 0
+        var changed = false
+        for (branch, length) in zip(branches, lengths) {
+            let origin = align(start)
+            let end = branch === branches.last ? extent : align(start + length)
+            let span = max(0, end - origin)
+            let frame = vertical ? NSRect(x: origin, y: 0, width: span, height: size.height)
+                : NSRect(x: 0, y: view.isFlipped ? origin : size.height - end, width: size.width, height: span)
+            if branch.view.frame != frame {
+                branch.view.frame = frame
+                changed = true
+            }
+            if recursive, branch.split != nil { branch.layoutTree(size: frame.size) }
+            start += length + divider
         }
-        return nil
-    }
-    private func savedLengths(along vertical: Bool, extent: CGFloat) -> [CGFloat] {
-        guard axis == vertical else { return [max(0, extent)] }
-        let content = max(0, extent - divider)
-        return branches[0].savedLengths(along: vertical, extent: content * fraction)
-            + branches[1].savedLengths(along: vertical, extent: content * (1 - fraction))
-    }
-    private func layoutTree() {
-        guard let vertical = axis else { return }
-        view.layoutSubtreeIfNeeded()
-        let items = lanes(along: vertical)
-        if laneWeights == nil { laneWeights = savedLengths(along: vertical, extent: extent) }
-        let minima = items.map { vertical ? $0.minimumSize.width : $0.minimumSize.height }
-        let lengths = PaneSizing.shares(total: extent - CGFloat(items.count - 1) * divider,
-            weights: laneWeights!, minima: minima)
-        placeRun(lengths, along: vertical)
-        items.forEach { $0.layoutTree() }
-    }
-    private func placeRun(_ lengths: [CGFloat], along vertical: Bool) {
-        guard axis == vertical, let splitView = split?.splitView as? PaneSplitView else { return }
-        let count = branches[0].lanes(along: vertical).count
-        let first = Array(lengths.prefix(count)), second = Array(lengths.dropFirst(count))
-        let position = first.reduce(0, +) + CGFloat(count - 1) * divider
-        fraction = extent > divider ? Double(position / (extent - divider)) : 0.5
-        // setPosition alone is only a request: nested split views can let their
-        // content constraints take the space back on the next layout pass.
-        // Keep the computed share authoritative, below the required outer size.
-        let firstView = branches[0].view
-        if firstExtent?.firstItem as? NSView !== firstView {
-            firstExtent?.isActive = false
-            firstExtent = vertical ? firstView.widthAnchor.constraint(equalToConstant: position)
-                : firstView.heightAnchor.constraint(equalToConstant: position)
-            firstExtent?.identifier = "paneFirstExtent"
-            firstExtent?.priority = .init(999)
-            firstExtent?.isActive = true
+        if changed {
+            view.needsDisplay = true
+            view.window?.invalidateCursorRects(for: view)
         }
-        firstExtent?.constant = position
-        splitView.placeDivider(position)
-        view.layoutSubtreeIfNeeded()
-        branches[0].placeRun(first, along: vertical)
-        branches[1].placeRun(second, along: vertical)
     }
 
     private func coordinate(_ windowPoint: NSPoint) -> CGFloat {
         guard let split else { return 0 }
-        let point = split.splitView.convert(windowPoint, from: nil)
-        return split.splitView.isVertical ? point.x :
-            (split.splitView.isFlipped ? point.y : split.splitView.bounds.height - point.y)
+        let point = split.convert(windowPoint, from: nil)
+        return split.isVertical ? point.x :
+            (split.isFlipped ? point.y : split.bounds.height - point.y)
     }
-    private func dividerCoordinate(in run: PaneLayoutController) -> CGFloat {
-        guard let split, let first = split.splitView.subviews.first else { return 0 }
-        let point: NSPoint
-        if split.splitView.isVertical { point = NSPoint(x: first.frame.maxX, y: 0) }
-        else { point = NSPoint(x: 0, y: split.splitView.isFlipped ? first.frame.maxY : first.frame.minY) }
-        return run.coordinate(split.splitView.convert(point, to: nil))
+    private func dividerCoordinate(_ index: Int) -> CGFloat {
+        guard let splitView = split else { return 0 }
+        let frame = splitView.arrangedSubviews[index].frame
+        if splitView.isVertical { return frame.maxX }
+        return splitView.isFlipped ? frame.maxY : splitView.bounds.height - frame.minY
     }
-    private func beginDividerDrag(at point: NSPoint) -> ((NSPoint) -> Void)? {
-        let run = run
-        guard let index = run.boundaryIndex(of: self) else { return nil }
-        if run.axis == true, root.resizeCanvasWidth != nil {
+    private func beginDividerDrag(_ divider: Int, at point: NSPoint) -> ((NSPoint) -> Void)? {
+        guard divider >= 0, divider < branches.count - 1 else { return nil }
+        let index = divider + 1
+        if axis == true, root.resizeCanvasWidth != nil {
             // Measure from where the drag began so it retraces exactly, and in
             // window coordinates: the canvas can scroll as its width changes.
             let widths = root.paneWidths()
-            return { [weak run] current in run?.resizeColumn(at: index, by: current.x - point.x, from: widths) }
+            return { [weak self] current in self?.resizeColumn(at: index, by: current.x - point.x, from: widths) }
         }
-        let grabOffset = run.coordinate(point) - dividerCoordinate(in: run)
-        return { [weak run] point in
-            guard let run else { return }
-            run.redistribute(at: index, coordinate: run.coordinate(point) - grabOffset)
+        let grabOffset = coordinate(point) - dividerCoordinate(divider)
+        return { [weak self] point in
+            guard let self else { return }
+            self.redistribute(at: index, coordinate: self.coordinate(point) - grabOffset)
         }
     }
-    private func moveDivider(to position: CGFloat) {
-        let run = run
-        guard let split, let first = split.splitView.subviews.first,
-              let index = run.boundaryIndex(of: self) else { return }
-        let firstLength = split.splitView.isVertical ? first.frame.width : first.frame.height
-        if run.axis == true, root.resizeCanvasWidth != nil {
-            run.resizeColumn(at: index, by: position - firstLength, from: root.paneWidths())
-            return
+    private func moveDivider(_ divider: Int, to position: CGFloat) {
+        guard divider >= 0, divider < branches.count - 1 else { return }
+        if axis == true, root.resizeCanvasWidth != nil {
+            resizeColumn(at: divider + 1, by: position - dividerCoordinate(divider), from: root.paneWidths())
+        } else {
+            redistribute(at: divider + 1, coordinate: position)
         }
-        run.redistribute(at: index, coordinate: dividerCoordinate(in: run) + position - firstLength)
     }
 
     /// Only the two lanes at the grabbed boundary trade space; a lane at its
@@ -514,7 +620,7 @@ final class PaneLayoutController: NSViewController {
     private func redistribute(at index: Int, coordinate: CGFloat) {
         let owner = root
         guard !owner.arranging, coordinate.isFinite, let vertical = axis else { return }
-        let items = lanes(along: vertical)
+        let items = branches
         guard index > 0, index < items.count else { return }
         // Measure before the canvas can grow and rescale every lane.
         var lengths = items.map { vertical ? $0.view.bounds.width : $0.view.bounds.height }
@@ -560,14 +666,14 @@ final class PaneLayoutController: NSViewController {
     /// follow; `delta` is measured from the widths in `start`.
     private func resizeColumn(at index: Int, by delta: CGFloat, from start: [ObjectIdentifier: CGFloat]) {
         let owner = root
-        let count = lanes(along: true).count
+        let count = branches.count
         guard !owner.arranging, delta.isFinite, index > 0, index < count else { return }
         owner.beginManualResize?()
         let span = axisSpan(in: owner)
         var resized = Set<ObjectIdentifier>(), following = Set<ObjectIdentifier>()
         func findLanes(_ node: PaneLayoutController) {
             if node.axis == true {
-                let items = node.lanes(along: true)
+                let items = node.branches
                 let ownSpan = node.axisSpan(in: owner)
                 if items.count == count, abs(ownSpan.0 - span.0) < 1, abs(ownSpan.1 - span.1) < 1 {
                     resized.insert(ObjectIdentifier(items[index - 1]))
@@ -586,9 +692,13 @@ final class PaneLayoutController: NSViewController {
             let addition = extra + (resized.contains(id) ? delta : 0) + (following.contains(id) ? slack : 0)
             let width: CGFloat
             if let vertical = node.axis {
-                let first = capture(node.branches[0], slack: slack, extra: vertical ? 0 : addition)
-                let second = capture(node.branches[1], slack: slack, extra: addition)
-                width = vertical ? first + node.divider + second : max(first, second)
+                var total = vertical ? node.dividers : 0
+                for child in node.branches {
+                    let extra = !vertical || child === node.branches.last ? addition : 0
+                    let childWidth = capture(child, slack: slack, extra: extra)
+                    total = vertical ? total + childWidth : max(total, childWidth)
+                }
+                width = total
             } else {
                 let original = start[id] ?? node.view.bounds.width
                 width = addition < 0 ? max(min(original, node.minimumSize.width), original + addition)
@@ -602,7 +712,7 @@ final class PaneLayoutController: NSViewController {
         if width < fill - 0.5 { width = capture(owner, slack: fill - width) }
         func saveWidths(_ node: PaneLayoutController) {
             if node.axis == true {
-                let items = node.lanes(along: true)
+                let items = node.branches
                 node.laneWeights = items.map { widths[ObjectIdentifier($0)]! }
                 items.forEach(saveWidths)
             } else {
@@ -616,13 +726,13 @@ final class PaneLayoutController: NSViewController {
     }
     private func axisSpan(in owner: PaneLayoutController) -> (CGFloat, CGFloat) {
         guard let split else { return (0, 0) }
-        let rect = owner.view.convert(split.splitView.bounds, from: split.splitView)
-        return split.splitView.isVertical ? (rect.minX, rect.maxX) : (rect.minY, rect.maxY)
+        let rect = owner.view.convert(split.bounds, from: split)
+        return split.isVertical ? (rect.minX, rect.maxX) : (rect.minY, rect.maxY)
     }
     private func synchronizeRuns(along vertical: Bool, span: (CGFloat, CGFloat), weights: [CGFloat], in owner: PaneLayoutController) {
         if axis == vertical {
             let ownSpan = axisSpan(in: owner)
-            let items = lanes(along: vertical)
+            let items = branches
             if items.count == weights.count, abs(ownSpan.0 - span.0) < 1, abs(ownSpan.1 - span.1) < 1 {
                 laneWeights = weights
             }
@@ -632,26 +742,19 @@ final class PaneLayoutController: NSViewController {
         }
     }
 
-    var snapshot: PaneLayout {
-        guard let vertical = axis else { return model }
-        let items = lanes(along: vertical)
-        // Persist the requested proportions, not a temporary minimum-size clamp.
-        // A narrow window or project switch must not erase the user's layout.
-        let lengths = PaneSizing.shares(total: extent - CGFloat(items.count - 1) * divider,
-            weights: laneWeights ?? savedLengths(along: vertical, extent: extent),
-            minima: Array(repeating: 0, count: items.count))
-        return snapshot(lengths: lengths, along: vertical)
+    /// Preserve the requested proportions across saves and merges, even
+    /// while a small window temporarily forces a pane to its minimum size.
+    private func requestedLengths(vertical: Bool, extent proposed: CGFloat? = nil) -> [CGFloat] {
+        let total = proposed ?? extent
+        return PaneSizing.shares(total: total - dividers, weights: weights(for: total, vertical: vertical),
+                                 minima: Array(repeating: 0, count: branches.count))
     }
 
-    private func snapshot(lengths: [CGFloat], along vertical: Bool) -> PaneLayout {
-        guard axis == vertical else { return snapshot }
-        let count = branches[0].lanes(along: vertical).count
-        let first = Array(lengths.prefix(count)), second = Array(lengths.dropFirst(count))
-        let content = lengths.reduce(0, +) + CGFloat(lengths.count - 2) * divider
-        let position = first.reduce(0, +) + CGFloat(count - 1) * divider
-        return .split(vertical: vertical, fraction: content > 0 ? Double(position / content) : fraction,
-            first: branches[0].snapshot(lengths: first, along: vertical),
-            second: branches[1].snapshot(lengths: second, along: vertical))
+    var snapshot: PaneLayout {
+        guard let vertical = axis, !branches.isEmpty else { return model }
+        let lengths = requestedLengths(vertical: vertical)
+        return PaneLayout.joinLanes(zip(branches, lengths).map { ($0.snapshot, $1) },
+                                    vertical: vertical, divider: divider)
     }
 
     /// Topology changes rebalance both axes, including perpendicular subgroups.
@@ -660,8 +763,9 @@ final class PaneLayoutController: NSViewController {
         root.restoreFractions()
     }
 
-    private func equalizeWeights() {
-        if let vertical = axis { laneWeights = Array(repeating: 1, count: lanes(along: vertical).count) }
+    func equalizeWeights() {
+        guard split != nil else { return }
+        laneWeights = Array(repeating: 1, count: branches.count)
         branches.forEach { $0.equalizeWeights() }
     }
 
@@ -675,10 +779,5 @@ final class PaneLayoutController: NSViewController {
         guard let vertical = axis else { return 1 }
         return vertical ? branches.reduce(0) { $0 + $1.columnCount }
             : branches.map(\.columnCount).max() ?? 1
-    }
-
-    func clearPreviews() {
-        (view as? TabSplitHostView)?.clearPreview()
-        branches.forEach { $0.clearPreviews() }
     }
 }

@@ -64,9 +64,10 @@ final class ModelCatalog {
             fallback = [.legacy, .legacyGoogle].contains(geminiSource)
                 ? [["model": "auto", "displayName": "Auto"]] : Self.geminiRecords
         case .grok: fallback = Self.grokRecords
+        case .ergo: fallback = Self.ergoRecords
         case .codex: fallback = [["model": InferenceSettings.preferred.model, "displayName": InferenceSettings.preferred.displayName]]
         // Only what is actually on this Mac. An empty list is the truth.
-        case .local: fallback = []
+        case .local, .openrouter: fallback = []
         }
         // Make the bundled release visible while an older saved catalog refreshes.
         let seed: [[String: Any]] = provider == .codex
@@ -159,7 +160,8 @@ final class ModelCatalog {
         case .codex: preferred = [InferenceSettings.preferred.model, "gpt-6.2-astra", "gpt-6-astra"]
         case .grok: preferred = [InferenceSettings.grokPreferredModel]
         case .claude: preferred = [InferenceSettings.claudePreferredModel]
-        case .local: return saved
+        case .ergo: preferred = [InferenceSettings.ergoPreferredModel]
+        case .local, .openrouter: return saved
         }
         return preferred.first(where: ids.contains) ?? ids.first
     }
@@ -178,6 +180,13 @@ final class ModelCatalog {
             ["model": $0.id, "displayName": $0.name, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "xhigh"]
         }
     }
+    static var ergoRecords: [[String: Any]] {
+        let efforts = InferenceSettings.ergoEfforts.map { ["reasoningEffort": $0] }
+        return InferenceSettings.ergoModels.map {
+            ["model": $0.id, "displayName": $0.name, "supportedReasoningEfforts": efforts,
+             "defaultReasoningEffort": InferenceSettings.ergoEfforts[0]]
+        }
+    }
     private static func key(_ provider: AgentProvider, _ kind: String) -> String { "thoughtstream.models.\(provider.rawValue).\(kind)" }
     private static func decode(_ data: Data?) -> [[String: Any]] {
         guard let data else { return [] }
@@ -190,11 +199,20 @@ enum ProviderModelDiscovery {
     /// A fresh transport reads capabilities without attaching to a chat,
     /// submitting a prompt, or changing the running conversation's model.
     static func models(for provider: AgentProvider, executable: URL) async throws -> [[String: Any]] {
+        if provider == .openrouter {
+            guard let key = OpenRouterConnection.sessionAPIKey else {
+                throw CodexConnection.error("Connect your OpenRouter account in Settings → Accounts → OpenRouter to load its models.")
+            }
+            return try await OpenRouterConnection.models(apiKey: key)
+        }
         if provider == .gemini {
             if let key = GeminiConnection.sessionAPIKey { return try await GeminiConnection.models(apiKey: key) }
             return try await GeminiModelDiscovery.models(executable: executable)
         }
         if provider == .grok { return try await GrokConnection.listModels(executable: executable) }
+        // AWS publishes Ergo inference profiles rather than a Codex model list.
+        // This is a release catalog; connecting a key verifies account access.
+        if provider == .ergo { return ModelCatalog.ergoRecords }
         if provider == .local {
             await LocalModelRegistry.shared.refresh()
             return LocalModelRegistry.shared.records

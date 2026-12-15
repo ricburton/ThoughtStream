@@ -66,6 +66,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     private let localRuntimeRows = NSStackView()
     private let localScanStatus = NSTextField(labelWithString: "")
     private var styleObserver: NSObjectProtocol?
+    private var accountCloseObserver: NSObjectProtocol?
     private var localObserver: NSObjectProtocol?
     private var localScan: Task<Void, Never>?
     private var localScanRequested = false
@@ -100,7 +101,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
             ])
         pages[.general] = page([layoutSection], note: "Each chat has its own region of the screen.")
 
-        pages[.accounts] = page(accounts.map(accountSection), note: "API keys are kept in memory until you quit.")
+        pages[.accounts] = page(accounts.map(accountSection), note: "API keys are saved in your Mac’s Keychain and restored when you open ThoughtStream.")
 
         pages[.localModels] = makeLocalModelsPage()
 
@@ -118,6 +119,10 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
             ])
         ], note: "Diagnostics apply to the focused conversation.")
 
+        accountCloseObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+            object: panel, queue: .main) { _ in
+            MainActor.assumeIsolated { accounts.filter { $0.provider == .openrouter }.forEach { $0.cancel() } }
+        }
         buildLayout(in: panel)
         navigation.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         showPage(.general)
@@ -136,6 +141,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     deinit {
         if let localObserver { NotificationCenter.default.removeObserver(localObserver) }
         if let styleObserver { NotificationCenter.default.removeObserver(styleObserver) }
+        if let accountCloseObserver { NotificationCenter.default.removeObserver(accountCloseObserver) }
     }
 
     private func applyInterfaceStyle() {
@@ -201,7 +207,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
             MainActor.assumeIsolated { self?.reloadLocalRuntimes() }
         }
         reloadLocalRuntimes()
-        return page([found, options], note: "Choose Local Model in the sidebar to use these servers. Remote servers receive your messages. API keys stay in memory until you quit. Scanning won’t load models into memory.")
+        return page([found, options], note: "Choose Local Model in the sidebar to use these servers. Remote servers receive your messages. API keys are saved in your Mac’s Keychain. Scanning won’t load models into memory.")
     }
 
     private func reloadLocalRuntimes() {
@@ -296,7 +302,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         guard let window else { return }
         let alert = NSAlert()
         alert.messageText = "Add a model server"
-        alert.informativeText = "Connect an OpenAI-compatible server. API keys require HTTPS, except for servers on this Mac. Keys stay in memory until you quit."
+        alert.informativeText = "Connect an OpenAI-compatible server. API keys require HTTPS, except for servers on this Mac, and are saved in your Mac’s Keychain."
         alert.addButton(withTitle: "Add Server"); alert.addButton(withTitle: "Cancel")
         let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 64))
         let field = NSTextField(frame: NSRect(x: 0, y: 40, width: 360, height: 24))
@@ -323,7 +329,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         let runtime = localModels.statuses[sender.tag].runtime
         let alert = NSAlert()
         alert.messageText = "API key for \(runtime.name)"
-        alert.informativeText = "Keys stay in memory until you quit. A change applies to the next message; a response in progress keeps its current key."
+        alert.informativeText = "The key is saved in your Mac’s Keychain. A change applies to the next message; a response in progress keeps its current key."
         alert.addButton(withTitle: "Save Key"); alert.addButton(withTitle: "Cancel")
         if localModels.hasAPIKey(for: runtime) { alert.addButton(withTitle: "Remove Key") }
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
@@ -553,7 +559,8 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     private func accountSection(_ controls: ProviderAccountControls) -> NSView {
         let local = NSStackView(views: [text("Account sign-in"), NSView(), controls.connectLocal])
         let entry = NSStackView(views: [controls.keyField, controls.connectKey])
-        let footer = NSStackView(views: [controls.status, NSView(), controls.getKey])
+        let removeKey = controls.provider == .openrouter ? [] : [controls.disconnectAccount]
+        let footer = NSStackView(views: [controls.status, NSView()] + removeKey + [controls.getKey])
         for line in [local, entry, footer] {
             line.orientation = .horizontal
             line.alignment = .centerY
@@ -565,7 +572,16 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         keyRow.spacing = 6
         keyRow.edgeInsets = NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
         for line in [entry, footer] { line.widthAnchor.constraint(equalTo: keyRow.widthAnchor).isActive = true }
-        return section(controls.provider.title, rows: [local, keyRow])
+        if controls.provider == .openrouter {
+            let browser = NSStackView(views: [controls.connectBrowser, NSView(), controls.cancelConnection, controls.disconnectAccount])
+            browser.orientation = .horizontal
+            browser.alignment = .centerY
+            browser.spacing = 8
+            browser.edgeInsets = NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
+            let note = text("Choose OpenRouter in the sidebar, then Search OpenRouter Models. Usage is billed to your OpenRouter account.", secondary: true)
+            return section(controls.provider.title, rows: [browser, keyRow, note])
+        }
+        return section(controls.provider.title, rows: controls.provider.supportsLocalSignIn ? [local, keyRow] : [keyRow])
     }
 
     private func row(_ title: String, detail: String, controls: [NSView]) -> NSView {

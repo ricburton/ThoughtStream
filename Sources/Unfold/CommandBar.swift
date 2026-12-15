@@ -166,6 +166,7 @@ final class CommandBar: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NS
             if let previousResponder { window?.makeFirstResponder(previousResponder) }
         }
         items = []; results = []; searchHistory = nil
+        table.reloadData()
         owner = nil; previousResponder = nil
     }
 
@@ -219,6 +220,8 @@ final class CommandBar: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NS
     func numberOfRows(in tableView: NSTableView) -> Int { results.count }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { CommandBarRow() }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        // Opening another window can flush a pending layout of the dismissed panel.
+        guard results.indices.contains(row) else { return nil }
         let item = results[row]
         let cell = NSTableCellView()
         let icon = NSImageView(image: NSImage(systemSymbolName: item.symbol, accessibilityDescription: nil) ?? NSImage())

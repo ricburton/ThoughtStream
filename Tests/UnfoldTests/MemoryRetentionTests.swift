@@ -108,6 +108,28 @@ final class MemoryRetentionTests: XCTestCase {
     }
 
     @MainActor
+    func testBurstOfReadsKeepsTheLastChatsRegardlessOfSidebarOrder() throws {
+        let root = try directory()
+        let sessions = (0..<8).map { index in
+            let session = Session(project: root, storageRoot: root)
+            session.report(.user, "Chat \(index)")
+            return session
+        }
+        defer { sessions.forEach { $0.stop() } }
+        // No sleeps between reads. The last two accesses are repeated visits
+        // and are neither the two newest nor the first two in sidebar order.
+        var lastOrder: UInt64 = 0
+        for index in [2, 5, 0, 7, 4, 1, 6, 3, 5, 2] {
+            _ = sessions[index].history
+            XCTAssertGreaterThan(sessions[index].historyAccessOrder, lastOrder)
+            lastOrder = sessions[index].historyAccessOrder
+        }
+        _ = sessions[0].residentHistory
+        SessionHistoryCache.trim(sessions.reversed(), maximumIdleChats: 2)
+        XCTAssertEqual(sessions.indices.filter { sessions[$0].isHistoryLoaded }, [2, 5])
+    }
+
+    @MainActor
     func testIdleByteBudgetEvictsLargeChatWithoutDeletingHistory() throws {
         let root = try directory()
         let session = Session(project: root, storageRoot: root)

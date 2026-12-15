@@ -1,6 +1,7 @@
 import AppKit
 import WebKit
 import CryptoKit
+import ImageIO
 
 extension NSAttributedString.Key {
     static let nativeJSON = NSAttributedString.Key("ThoughtStream.nativeJSON")
@@ -8,36 +9,78 @@ extension NSAttributedString.Key {
 
 actor NativeImageStore {
     static let shared = NativeImageStore()
+    private static let byteLimit = 80 * 1024 * 1024
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForResource = 20
+        return URLSession(configuration: config)
+    }()
     private var cache: [String: Data] = [:]
+    private var downloads: [String: Task<Data, Error>] = [:]
     private var bytes = 0
+
+    /// The transcript can show many images at once. Decode only the pixels
+    /// needed for a Retina preview, leaving the original for the image window.
+    func preview(for reference: NativeImageReference, project: URL?) async throws -> CGImage {
+        let data = try await data(for: reference, project: project)
+        try Task.checkCancellation()
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 960,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { throw CocoaError(.fileReadCorruptFile) }
+        return preview
+    }
+
     func data(for reference: NativeImageReference, project: URL?) async throws -> Data {
+        try Task.checkCancellation()
+        let source = reference.source
+        let inline = source.hasPrefix("data:image/")
+        guard source.utf8.count <= 112 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+        let url = inline ? nil : URL(string: source)
+        if !inline, !["http", "https"].contains(url?.scheme?.lowercased() ?? "") {
+            // Files are frequently overwritten during a conversation. Do not
+            // keep stale file bytes in the shared URL cache across chats.
+            let file: URL
+            if let url, url.scheme != nil {
+                guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else { throw CocoaError(.fileReadUnsupportedScheme) }
+                file = url
+            } else if source.hasPrefix("/") || source.hasPrefix("~/") {
+                file = URL(fileURLWithPath: (source as NSString).expandingTildeInPath)
+            } else if let project { file = project.appendingPathComponent(source) }
+            else { throw CocoaError(.fileNoSuchFile) }
+            return try Self.read(file)
+        }
         // Data URLs can be megabytes long; do not retain them again as keys.
-        let key = SHA256.hash(data: Data(((project?.path ?? "") + reference.source).utf8))
+        let key = SHA256.hash(data: Data(source.utf8))
             .map { String(format: "%02x", $0) }.joined()
         if let data = cache[key] { return data }
-        let source = reference.source
+        if let download = downloads[key] { return try await download.value }
         let data: Data
-        if source.hasPrefix("data:image/"), let comma = source.firstIndex(of: ",") {
+        if let url {
+            // Activity and conversation can request the same URL in one flush.
+            let task = Task { [session] in
+                let (download, response) = try await session.download(from: url)
+                defer { try? FileManager.default.removeItem(at: download) }
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw CocoaError(.fileReadUnknown) }
+                return try Self.read(download)
+            }
+            downloads[key] = task
+            defer { downloads[key] = nil }
+            data = try await task.value
+        } else {
+            guard let comma = source.firstIndex(of: ",") else { throw CocoaError(.fileReadCorruptFile) }
             let value = String(source[source.index(after: comma)...])
             if source[..<comma].contains(";base64"), let decoded = Data(base64Encoded: value, options: .ignoreUnknownCharacters) { data = decoded }
             else if let decoded = value.removingPercentEncoding { data = Data(decoded.utf8) }
             else { throw CocoaError(.fileReadCorruptFile) }
-        } else if let url = URL(string: source), ["http", "https"].contains(url.scheme ?? "") {
-            var request = URLRequest(url: url); request.timeoutInterval = 20
-            let (download, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { throw CocoaError(.fileReadUnknown) }
-            data = download
-        } else {
-            let url: URL
-            if source.hasPrefix("file://"), let file = URL(string: source) { url = file }
-            else if source.hasPrefix("/") || source.hasPrefix("~/") { url = URL(fileURLWithPath: (source as NSString).expandingTildeInPath) }
-            else if let project { url = project.appendingPathComponent(source) }
-            else { throw CocoaError(.fileNoSuchFile) }
-            let values = try url.resourceValues(forKeys: [.fileSizeKey])
-            guard (values.fileSize ?? 0) <= 80 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
-            data = try Data(contentsOf: url, options: .mappedIfSafe)
         }
-        guard data.count <= 80 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+        guard data.count <= Self.byteLimit else { throw CocoaError(.fileReadTooLarge) }
         let budget = 32 * 1024 * 1024
         if data.count <= budget {
             if bytes + data.count > budget { cache.removeAll(); bytes = 0 }
@@ -47,6 +90,15 @@ actor NativeImageStore {
         }
         return data
     }
+
+    private static func read(_ url: URL) throws -> Data {
+        let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard values.isRegularFile == true else { throw CocoaError(.fileReadUnknown) }
+        guard let size = values.fileSize, size <= byteLimit else { throw CocoaError(.fileReadTooLarge) }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= byteLimit else { throw CocoaError(.fileReadTooLarge) }
+        return data
+    }
 }
 
 @MainActor
@@ -54,6 +106,8 @@ final class NativeFeedScrollView: NSScrollView {
     var onScrollUp: (() -> Void)?
     var onUserScroll: (() -> Void)?
     var onWillResize: (() -> Void)?
+    var onFindBarVisibility: ((Bool) -> Void)?
+    override var isFindBarVisible: Bool { didSet { onFindBarVisibility?(isFindBarVisible) } }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         // Clip the scrolling document itself, keeping overlay scrollers outside
@@ -97,11 +151,15 @@ enum NativeFeedLayout {
         if case .collapsed = state { return (42 + CodeCollapse.visibleHeight(text) + 8, state) }
         return (42 + full + 8, state)
     }
-    static func height(_ block: NativeFeedBlock, width: CGFloat, images: [String: NSImage]) -> CGFloat {
+    static func height(_ block: NativeFeedBlock, width: CGFloat, images: [String: NSImage],
+                       renderedText: NativeFeedTextView? = nil) -> CGFloat {
+        func measure(_ text: NSAttributedString, width: CGFloat) -> CGFloat {
+            renderedText?.height(forWidth: width) ?? textHeight(text, width: width)
+        }
         switch block {
         case .header(_, _, _, let size, let rawSource): return max(rawSource == nil ? 18 : 28, size)
-        case .text(let text): return textHeight(text, width: width)
-        case .prose(let text, let tone): return textHeight(text, width: width - (tone == .user ? 36 : 20)) + (tone == .user ? 24 : 4)
+        case .text(let text): return measure(text, width: width)
+        case .prose(let text, let tone): return measure(text, width: width - (tone == .user ? 36 : 20)) + (tone == .user ? 24 : 4)
         case .code(let text, let source, let label): return code(text, source: source, label: label, width: width).height
         case .html: return 330
         case .image(let reference):
@@ -113,6 +171,7 @@ enum NativeFeedLayout {
 
 @MainActor
 final class NativeFeedTextView: NSTextView, NSTextViewDelegate {
+    var linkOpener = FeedLinkOpener()
     private var isJSON: Bool
     private var streamAnimator: StreamTextAnimator?
     private var jsonTracking: NSTrackingArea?
@@ -138,6 +197,17 @@ final class NativeFeedTextView: NSTextView, NSTextViewDelegate {
             streamAnimator = StreamTextAnimator(view: self, state: reveal)
             streamAnimator?.start()
         }
+    }
+    /// Measure visible text using the same glyphs that draw it. Constructing
+    /// a second storage and layout manager per block per pixel is expensive.
+    func height(forWidth width: CGFloat) -> CGFloat? {
+        guard let container = textContainer, let layout = layoutManager else { return nil }
+        let width = max(40, width)
+        if container.containerSize.width != width {
+            container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        }
+        layout.ensureLayout(for: container)
+        return ceil(layout.usedRect(for: container).height) + 4
     }
     /// A collapsed card lays out only the lines it shows, so nothing is
     /// typeset or painted past its edge. Zero removes the limit.
@@ -259,8 +329,8 @@ final class NativeFeedTextView: NSTextView, NSTextViewDelegate {
         }
     }
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-        guard let url = link as? URL, ["http", "https", "mailto"].contains(url.scheme ?? "") else { return true }
-        NSWorkspace.shared.open(url); return true
+        if let url = FeedLink.clickedURL(link) { linkOpener.open(url, from: textView) }
+        return true
     }
 }
 
@@ -487,7 +557,7 @@ final class NativeFeedHeading: NSView {
 @MainActor
 final class NativeProseView: NativeFeedCard {
     private let tone: NativeTextTone
-    private let content: NativeFeedTextView
+    fileprivate let content: NativeFeedTextView
     init(text: NSAttributedString, tone: NativeTextTone, reveal: StreamTextRevealState? = nil) {
         self.tone = tone
         content = NativeFeedTextView(text, reveal: reveal)
@@ -528,7 +598,13 @@ final class NativeFeedRow: NSView {
         super.init(frame: .zero)
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false; addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14), stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14), stack.topAnchor.constraint(equalTo: topAnchor, constant: 10), stack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -10)])
+        // The table starts a new row at its estimated height. Its contents
+        // can already be taller until noteHeightOfRows applies the measurement.
+        let bottom = stack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -10)
+        bottom.priority = .init(999)
+        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+                                     stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+                                     stack.topAnchor.constraint(equalTo: topAnchor, constant: 10), bottom])
         update(blocks: blocks, width: width, images: images, reveal: reveal, accent: accent)
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
@@ -579,7 +655,8 @@ final class NativeFeedRow: NSView {
                 case .code(let text, let source, let label):
                     let card = NativeCodeView(text: text, source: source, label: label, reveal: state(text))
                     card.onToggle = { [weak self] in self?.remeasure($0) }
-                    content = card                case .html(let html): content = NativeHTMLBlock(html: html, open: openHTML)
+                    content = card
+                case .html(let html): content = NativeHTMLBlock(html: html, open: openHTML)
                 case .image(let reference): content = NativeImageBlock(image: images[reference.source], title: reference.title, open: openImage)
                 }
                 if index < blockHeights.count {
@@ -590,7 +667,9 @@ final class NativeFeedRow: NSView {
                 content.translatesAutoresizingMaskIntoConstraints = false
                 stack.insertArrangedSubview(content, at: index)
                 content.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-                let height = content.heightAnchor.constraint(equalToConstant: 0); height.isActive = true
+                // A zero-height card conflicts with its header and insets.
+                // Activate this only after the first measurement below.
+                let height = content.heightAnchor.constraint(equalToConstant: 0)
                 if index < blockHeights.count { blockHeights[index] = (block, height) }
                 else { blockHeights.append((block, height)) }
             }
@@ -619,19 +698,31 @@ final class NativeFeedRow: NSView {
         guard abs(width - layoutWidth) > 0.5 else { return contentHeight }
         layoutWidth = width
         layoutImages = images
-        for index in blockHeights.indices { measure(index, width: width, images: images) }
+        for index in blockHeights.indices {
+            // If explicit lines alone exceed the collapse threshold, no
+            // width can unwrap this output below it. A toggle or new text
+            // still goes through the full measurement path.
+            if let card = stack.arrangedSubviews[index] as? NativeCodeView,
+               case .collapsed(let lines) = card.collapse, CGFloat(lines) > CodeCollapse.thresholdLines { continue }
+            measure(index, width: width, images: images)
+        }
         updateContentHeight()
         return contentHeight
     }
     private func measure(_ index: Int, width: CGFloat, images: [String: NSImage]) {
         let (block, constraint) = blockHeights[index]
-        if case .code(let text, let source, let label) = block, let card = stack.arrangedSubviews[index] as? NativeCodeView {
+        let child = stack.arrangedSubviews[index]
+        let height: CGFloat
+        if case .code(let text, let source, let label) = block, let card = child as? NativeCodeView {
             let layout = NativeFeedLayout.code(text, source: source, label: label, width: width - 28)
             card.setCollapse(layout.collapse)
-            constraint.constant = layout.height
+            height = layout.height
         } else {
-            constraint.constant = NativeFeedLayout.height(block, width: width - 28, images: images)
+            let text = child as? NativeFeedTextView ?? (child as? NativeProseView)?.content
+            height = NativeFeedLayout.height(block, width: width - 28, images: images, renderedText: text)
         }
+        if constraint.constant != height { constraint.constant = height }
+        if !constraint.isActive { constraint.isActive = true }
     }
     private func remeasure(_ card: NativeCodeView) {
         guard let index = stack.arrangedSubviews.firstIndex(of: card), index < blockHeights.count else { return }

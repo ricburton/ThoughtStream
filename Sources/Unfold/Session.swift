@@ -38,6 +38,11 @@ final class Session {
     private var grok: GrokConnection?
     private var grokExecutable: URL?
     private var local: LocalModelConnection?
+    private var openrouter: OpenRouterConnection?
+    var makeOpenRouterConnection: () -> OpenRouterConnection = { OpenRouterConnection() }
+    var openRouterModelRecord: (String) -> [String: Any]? = { model in
+        InferenceSettings.modelRecord(for: model, in: ModelCatalog().models(for: .openrouter))
+    }
     /// Finds and starts local runtimes. Replaced in tests.
     var localModels = LocalModelRegistry.shared
     var makeLocalConnection: () -> LocalModelConnection = { LocalModelConnection() }
@@ -149,13 +154,22 @@ final class Session {
     private var savedLastActivity: Date?
     private var savedConversationActivity: Date?
     private(set) var lastHistoryAccess = Date()
+    // Several chats can be read within the same clock tick. Session is
+    // main-actor isolated, so this sequence orders those reads across chats.
+    private static var historySequence: UInt64 = 0
+    private(set) var historyAccessOrder: UInt64 = 0
+    private func recordHistoryAccess() {
+        lastHistoryAccess = Date()
+        Self.historySequence &+= 1
+        historyAccessOrder = Self.historySequence
+    }
     private var lastRuntimeActivity = Date()
     // Yield the buffer in place: streaming must not copy the entire transcript.
     private var feed: FeedBuffer {
         _read { loadLocalHistory(); yield residentFeed }
         _modify { loadLocalHistory(); yield &residentFeed }
     }
-    var history: [StreamRecord] { lastHistoryAccess = Date(); return outbox.decorate(feed.records) }
+    var history: [StreamRecord] { recordHistoryAccess(); return outbox.decorate(feed.records) }
     /// The resident records, without counting as a read. Background work such
     /// as naming chats must not keep an idle chat's history and runtime alive.
     var residentHistory: [StreamRecord] { outbox.decorate(residentFeed.records) }
@@ -244,7 +258,7 @@ final class Session {
     func loadLocalHistory() {
         guard !isHistoryLoaded else { return }
         isHistoryLoaded = true
-        lastHistoryAccess = Date()
+        recordHistoryAccess()
         let store = historyStore
         let loaded = persistence.sync { store.load() }
         let cancelled = (try? outbox.removeLegacyRestartPrompts()) ?? []
@@ -340,13 +354,14 @@ final class Session {
     /// This never interrupts a running turn or an unresolved queued submission.
     func suspendIdleRuntime(now: Date = Date()) {
         guard canReleaseHistory, now.timeIntervalSince(max(lastRuntimeActivity, lastHistoryAccess)) >= 300,
-              client != nil || claude != nil || local != nil else { return }
+              client != nil || claude != nil || local != nil || openrouter != nil else { return }
         intentionalStop = true
         connectionGeneration = UUID()
         let runtime = client; client = nil
         runtime?.stop(terminateRuntime: true)
         claude?.stop(); claude = nil; claudeSettings = nil
         local?.stop(); local = nil
+        openrouter?.stop(); openrouter = nil
         ready = false
         flushProtocol()
     }
@@ -360,7 +375,7 @@ final class Session {
     }
 
     func wasQueuedSteerRejected(_ message: QueuedChat) async -> Bool {
-        guard provider == .codex, message.state == .uncertain, (message.attempts ?? 1) == 1,
+        guard [.codex, .ergo].contains(provider), message.state == .uncertain, (message.attempts ?? 1) == 1,
               let expectedTurn = message.expectedTurn, let thread,
               queueJournalChecked.insert(message.id).inserted else { return false }
         let url = folder.appendingPathComponent("protocol.jsonl")
@@ -405,7 +420,7 @@ final class Session {
     }
     func report(_ kind: StreamKind, _ text: String, language: String? = nil, item: String? = nil, delta: Bool = false, command: CommandActivity? = nil) {
         let record = StreamRecord(kind: kind.rawValue, text: text, language: language, itemID: item, command: command)
-        if turn != nil, [.prose, .reasoning, .command, .code, .output, .change, .tool].contains(kind) { turnHadActivity = true }
+        if turn != nil, [.prose, .image, .reasoning, .command, .code, .output, .change, .tool].contains(kind) { turnHadActivity = true }
         persistMutation(.init(record: record, merging: delta))
         feed.append(record, merging: delta)
         panes.forEach { $0.value?.append(record, item: item, delta: delta) }
@@ -507,7 +522,7 @@ final class Session {
     }
 
     func loadHistory(using history: ProjectHistory, refresh: Bool = false) async throws {
-        guard needsHistory || refresh, provider == .codex, let thread else { return }
+        guard needsHistory || refresh, [.codex, .ergo].contains(provider), let thread else { return }
         if let historyLoad { return try await historyLoad.value }
         let task = Task { @MainActor in
             let records = try await history.transcript(thread)
@@ -544,6 +559,7 @@ final class Session {
 
     func connect(_ executable: URL, persistentRuntime: Bool = true) async throws {
         if ready { return }
+        if provider == .openrouter { try connectOpenRouter(); return }
         if provider == .gemini {
             let connection = GeminiConnection()
             connection.onEvent = { [weak self] in self?.receive($0) }
@@ -564,7 +580,7 @@ final class Session {
         }
         if provider == .claude { try await connectClaude(executable); return }
         if provider == .local { try await connectLocal(); return }
-        guard !connecting else { throw CodexConnection.error("Codex is already connecting. Please try again when it is ready.") }
+        guard !connecting else { throw CodexConnection.error("\(provider.label) is already connecting. Please try again when it is ready.") }
         connecting = true; intentionalStop = false
         let generation = connectionGeneration
         defer { connecting = false }
@@ -582,14 +598,25 @@ final class Session {
             self.resumeConnection()
         }
         do {
-            try await runtime.start(executable: executable, project: project, persistentID: persistentRuntime ? id : nil)
+            if provider == .ergo {
+                try await runtime.startErgo(executable: executable, directory: project,
+                                           runtimeRoot: storageRoot == Self.base ? nil : storageRoot.appendingPathComponent("ErgoCodex", isDirectory: true))
+            } else {
+                try await runtime.start(executable: executable, project: project, persistentID: persistentRuntime ? id : nil)
+            }
             // Resume also carries inference settings, so discover capabilities
             // before sending any thread or turn settings.
             let models: [[String: Any]]
-            do { models = try await runtime.listModels() }
-            catch {
-                guard thread != nil else { throw error }
-                models = []
+            if provider == .ergo {
+                // Bedrock has no OpenAI-compatible model-list endpoint. These
+                // are documented profiles; account access is checked by inference.
+                models = ModelCatalog.ergoRecords
+            } else {
+                do { models = try await runtime.listModels() }
+                catch {
+                    guard thread != nil else { throw error }
+                    models = []
+                }
             }
             codexModels = models
             onModels?(codexModels)
@@ -705,7 +732,49 @@ final class Session {
         }
         save()
     }
+    func connectOpenRouter() throws {
+        guard OpenRouterConnection.sessionAPIKey != nil else {
+            throw CodexConnection.error("Connect your OpenRouter API key in Settings → Accounts → OpenRouter first.")
+        }
+        if openrouter == nil {
+            let connection = makeOpenRouterConnection()
+            connection.onEvent = { [weak self] in self?.receive($0) }
+            openrouter = connection
+        }
+        intentionalStop = false; ready = true; turnWasInterrupted = false
+        onStatus?("OpenRouter ready")
+    }
+
+    private func sendOpenRouter(_ prompt: String, attachments: [ChatAttachment], model: String?, queuedID: UUID?) throws {
+        _ = try Self.messageInput(prompt, attachments: attachments)
+        guard turn == nil else { throw CodexConnection.error("Wait for OpenRouter to finish, or stop the current turn.") }
+        try connectOpenRouter()
+        guard let connection = openrouter else { return }
+        let settings = InferenceSettings(model: model ?? inferenceSettings.model, effort: "default", tier: "default")
+        guard !settings.model.isEmpty else { throw CodexConnection.error("Choose an OpenRouter model from the model menu first.") }
+        if !connection.hasContext { connection.seed(from: history) }
+        let images = try attachments.map { try Data(contentsOf: URL(fileURLWithPath: $0.path)) }
+        if let queuedID { try markQueueSubmitting(queuedID, baseline: nil) }
+        do {
+            try connection.send(text: prompt, images: images, model: settings.model, project: project,
+                                modelRecord: openRouterModelRecord(settings.model))
+        } catch {
+            if let queuedID { try? outbox.update(queuedID, state: .queued) }
+            throw error
+        }
+        if queuedID == nil { setInferenceSettings(settings) }
+        if title == "New chat" { title = String((prompt.isEmpty ? attachments.first?.name ?? "Image chat" : prompt).prefix(50)) }
+        if queuedID == nil {
+            if !prompt.isEmpty { report(.user, prompt) }
+            for attachment in attachments { report(.user, Self.pretty(["type": "local_image", "path": attachment.path, "name": attachment.name])) }
+        }
+        save()
+    }
+
     func isAuthenticated() async throws -> Bool {
+        // A key is present, but only Bedrock inference can confirm its access.
+        if provider == .ergo { return false }
+        if provider == .openrouter { return OpenRouterConnection.sessionAPIKey != nil }
         // Gemini validates its own OAuth/API-key credentials when a turn starts.
         // CLI readiness is deliberately not reported as authenticated.
         if provider == .gemini || provider == .grok { return false }
@@ -728,6 +797,10 @@ final class Session {
         return input
     }
     func send(_ prompt: String, attachments: [ChatAttachment] = [], model: String? = nil, effort: String? = nil, tier: String? = nil, queuedID: UUID? = nil) async throws {
+        if provider == .openrouter {
+            try sendOpenRouter(prompt, attachments: attachments, model: model, queuedID: queuedID)
+            return
+        }
         if provider == .gemini {
             try sendGemini(prompt, attachments: attachments, model: model, queuedID: queuedID)
             return
@@ -744,16 +817,29 @@ final class Session {
             try await sendLocal(prompt, attachments: attachments, model: model, queuedID: queuedID)
             return
         }
-        guard let client = client, ready else { throw CodexConnection.error("Connect Codex first.") }
+        guard let client = client, ready else { throw CodexConnection.error("Connect \(provider.label) first.") }
         await usageResetTask?.value
         try Task.checkCancellation()
-        guard self.client === client, ready else { throw CodexConnection.error("Connect Codex first.") }
+        guard self.client === client, ready else { throw CodexConnection.error("Connect \(provider.label) first.") }
+        if provider == .ergo, !attachments.isEmpty {
+            throw CodexConnection.error("Amazon Ergo accepts text only. Remove the images or choose a model that supports them.")
+        }
         let input = try Self.messageInput(prompt, attachments: attachments)
         let saved = inferenceSettings
         let requested = InferenceSettings(model: model ?? saved.model, effort: effort ?? saved.effort, tier: tier ?? saved.tier)
         // Steering supplies input to an existing turn and cannot change its tier.
         let settings: InferenceSettings
-        if turn != nil { settings = requested }
+        if provider == .ergo {
+            guard !requested.model.isEmpty,
+                  requested.model.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+                  !requested.model.hasPrefix("amazon.ergo-") else {
+                throw CodexConnection.error("Choose an Amazon Ergo inference profile, such as global.amazon.ergo-1.0. The base model ID cannot be invoked directly.")
+            }
+            guard InferenceSettings.ergoEfforts.contains(requested.effort) else {
+                throw CodexConnection.error("Choose a supported Amazon Ergo reasoning effort. Ergo always uses reasoning.")
+            }
+            settings = InferenceSettings(model: requested.model, effort: requested.effort, tier: "default")
+        } else if turn != nil { settings = requested }
         else { settings = try await confirmedCodexSettings(requested, using: client, refresh: true) }
         if queuedID == nil || settings != requested {
             setInferenceSettings(settings)
@@ -873,6 +959,10 @@ final class Session {
     }
 
     func interrupt() async throws {
+        if provider == .openrouter {
+            guard let openrouter, turn != nil else { throw CodexConnection.error("No active turn.") }
+            openrouter.interrupt(); return
+        }
         if provider == .grok {
             guard let grok, turn != nil else { throw CodexConnection.error("No active turn.") }
             grok.interrupt(); return
@@ -894,6 +984,10 @@ final class Session {
     }
     func respond(_ id: Any, _ result: [String: Any]) throws {
         guard requests.contains(String(describing: id)) else { throw CodexConnection.error("This request is no longer pending.") }
+        if provider == .openrouter {
+            guard let openrouter, ready else { throw CodexConnection.error("OpenRouter is disconnected.") }
+            try openrouter.respond(String(describing: id), result: result); resolveRequest(id); return
+        }
         if provider == .claude {
             guard let claude, ready else { throw CodexConnection.error("Claude Code is disconnected.") }
             try claude.respond(String(describing: id), result: result); resolveRequest(id); return
@@ -902,7 +996,7 @@ final class Session {
             guard let local else { throw CodexConnection.error("The local model is no longer running this turn.") }
             try local.respond(String(describing: id), result: result); resolveRequest(id); return
         }
-        guard let client = client, ready else { throw CodexConnection.error("Codex is disconnected.") }
+        guard let client = client, ready else { throw CodexConnection.error("\(provider.label) is disconnected.") }
         try client.respond(id, result: result); resolveRequest(id); report(.system, "Response sent. The action is not yet confirmed complete.")
     }
     func isPending(_ id: Any) -> Bool { requests.contains(String(describing: id)) }
@@ -921,10 +1015,10 @@ final class Session {
         if provider == .grok {
             throw CodexConnection.error("Grok does not support forking here yet. Start a new Grok chat instead.")
         }
-        if provider == .local {
-            guard turn == nil else { throw CodexConnection.error("Finish or stop the local model's turn before forking.") }
+        if provider == .local || provider == .openrouter {
+            guard turn == nil else { throw CodexConnection.error("Finish or stop the model's turn before forking.") }
             // The fork rebuilds its context from this copied history on first send.
-            let session = Session(project: project, title: title + " · fork", storageRoot: storageRoot, provider: .local)
+            let session = Session(project: project, title: title + " · fork", storageRoot: storageRoot, provider: provider)
             session.setInferenceSettings(inferenceSettings)
             session.reconcileHistory(history)
             return session
@@ -939,7 +1033,7 @@ final class Session {
         guard let client = client, let thread = thread, turn == nil else { throw CodexConnection.error("Finish or interrupt an active turn before forking.") }
         let result = try await client.request("thread/fork", ["threadId": thread])
         guard let newID = (result["thread"] as? [String: Any])?["id"] as? String else { throw CodexConnection.error("The runtime did not return a fork.") }
-        let session = Session(project: project, title: title + " · fork", thread: newID, storageRoot: storageRoot)
+        let session = Session(project: project, title: title + " · fork", thread: newID, storageRoot: storageRoot, provider: provider)
         session.setInferenceSettings(inferenceSettings)
         session.reconcileHistory(history)
         session.report(.system, "Forked from \(thread). The runtime copied context; the original local feed remains intact."); return session
@@ -968,7 +1062,7 @@ final class Session {
         // Deltas after reconnection append to the hydrated prefix exactly once.
         if turn != nil {
             for record in history {
-                if let id = record.itemID, let kind = StreamKind(rawValue: record.kind), [.prose, .reasoning, .output].contains(kind) {
+                if let id = record.itemID, let kind = StreamKind(rawValue: record.kind), [.prose, .image, .reasoning, .output].contains(kind) {
                     streamed[id, default: ""] += record.text
                 }
             }
@@ -981,7 +1075,7 @@ final class Session {
         turnWasInterrupted = turnWasInterrupted || turn != nil
         stopMessageQueue(); historyLoad?.cancel(); protocolRecovery?.cancel(); if isHistoryLoaded { save() }; flushProtocol(); persistence.sync {}
         client?.stop(terminateRuntime: !turnWasInterrupted)
-        claude?.stop(); gemini?.stop(); grok?.stop(); local?.stop(); ready = false; turn = nil
+        claude?.stop(); gemini?.stop(); grok?.stop(); local?.stop(); openrouter?.stop(); openrouter = nil; ready = false; turn = nil
     }
     func disconnectForAccessChange(to mode: AccessMode) {
         connectionGeneration = UUID(); turnWasInterrupted = false
@@ -991,6 +1085,7 @@ final class Session {
         runtime?.stop(terminateRuntime: true); claude?.stop(); claude = nil; local?.stop(); resolveAllRequests()
         gemini?.stop(); gemini = nil
         grok?.stop(); grok = nil
+        openrouter?.stop(); openrouter = nil
         settleRunningCommands(as: .interrupted)
         report(.system, "Access changed to \(mode.label). The \(provider.label) runtime was stopped. Existing file changes and independent background processes are not undone.")
         onStatus?(mode.label + " · disconnected")
@@ -1040,7 +1135,8 @@ final class Session {
             }
             if type == "fileChange" { for change in item["changes"] as? [[String: Any]] ?? [] { report(.change, (change["path"] as? String ?? "") + "\n" + (change["diff"] as? String ?? Self.pretty(change)), language: "diff") } }
             if type == "contextCompaction" { report(.compaction, "The runtime reported context compaction. The condensed context and omitted material were not supplied in this event.") }
-            if ["mcpToolCall", "dynamicToolCall", "webSearch"].contains(type) { report(.tool, Self.pretty(item)) }
+            if type == "imageGeneration" { reportGeneratedImage(item) }
+            if ["mcpToolCall", "dynamicToolCall", "webSearch", "imageView"].contains(type) { report(.tool, Self.pretty(item)) }
         case "turn/diff/updated": report(.change, p["diff"] as? String ?? Self.pretty(p), language: "diff")
         case "turn/started":
             turnRevision += 1; turnWasInterrupted = false
@@ -1050,10 +1146,13 @@ final class Session {
             save()
         case "turn/completed":
             turnRevision += 1; turnWasInterrupted = false
-            turn = nil; resolveAllRequests(); streamed.removeAll()
-            settleRunningCommands(as: .unknown)
             let turnData = p["turn"] as? [String: Any] ?? [:]
             let status = turnData["status"] as? String ?? "unknown"
+            if status == "completed", let items = turnData["items"] as? [[String: Any]] {
+                for item in items where item["type"] as? String == "imageGeneration" { reportGeneratedImage(item) }
+            }
+            turn = nil; resolveAllRequests(); streamed.removeAll()
+            settleRunningCommands(as: .unknown)
             let errorText = (turnData["error"] as? [String: Any]).map { $0["message"] as? String ?? Self.pretty($0) }
             // A turn the connection killed before any reply is pushed again.
             let retried = retryDroppedTurn(status: status, error: errorText)
@@ -1260,6 +1359,21 @@ final class Session {
             updateCommand(activity, id: id)
         }
     }
+    /// A completed turn can repeat an earlier event, or supply the only copy
+    /// after a disconnect. Image results are complete items, never text deltas.
+    private func reportGeneratedImage(_ item: [String: Any]) {
+        let id = item["id"] as? String
+        let previous = id.flatMap { streamed[$0] }
+        if let previous, !previous.isEmpty { return }
+        if let image = NativeImageReference.generated(item) {
+            report(.image, image.source, item: id)
+            if let id { streamed[id] = image.source }
+        } else if previous == nil {
+            report(.tool, Self.pretty(item), item: id)
+            if let id { streamed[id] = "" }
+        }
+    }
+
     private func finish(_ kind: StreamKind, text: String, item: String) {
         guard !text.isEmpty, streamed[item] != text else { return }
         let prior = streamed[item] ?? ""

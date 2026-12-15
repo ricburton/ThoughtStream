@@ -5,6 +5,9 @@ import XCTest
 @MainActor
 final class GeminiTests: XCTestCase {
     func testCatalogAndSelectionStayScopedAndSurviveReopening() throws {
+        let previousSignIn = AccountProvider.gemini.prefersSignIn
+        defer { AccountProvider.gemini.prefersSignIn = previousSignIn }
+        AccountProvider.gemini.prefersSignIn = false
         let suite = "GeminiTests-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -142,6 +145,9 @@ final class GeminiTests: XCTestCase {
     }
 
     func testLegacySubprocessStripsNestedSessionAndDisablesTelemetry() async throws {
+        let previousSignIn = AccountProvider.gemini.prefersSignIn
+        defer { AccountProvider.gemini.prefersSignIn = previousSignIn }
+        AccountProvider.gemini.prefersSignIn = false
         let executable = URL(fileURLWithPath: "/usr/local/bin/gemini")
         let sanitized = GeminiConnection.subprocessEnvironment(
             from: [

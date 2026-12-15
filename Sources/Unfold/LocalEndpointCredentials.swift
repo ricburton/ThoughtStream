@@ -1,7 +1,8 @@
 import Foundation
 
-/// Session-only credentials, scoped to a complete normalized server address.
-/// Keys never become part of a runtime, model record, URL, or saved preference.
+/// The keys in use, scoped to a complete normalized server address. Keys never
+/// become part of a runtime, model record, URL, or saved preference; the app's
+/// `LocalModelRegistry` keeps them in the Keychain between launches.
 final class LocalEndpointCredentials: @unchecked Sendable {
     static let shared = LocalEndpointCredentials()
     private let lock = NSLock()

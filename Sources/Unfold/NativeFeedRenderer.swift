@@ -16,6 +16,7 @@ struct NativeFeedRenderer {
     let analyses: [String: PythonAnalysis]
     var requestedCode: [CodeAnalysisRequest] = []
     private(set) var blocks: [NativeFeedBlock] = []
+    private var linkedImages: [NativeImageReference] = []
     private var buffer = NSMutableAttributedString(string: "")
     private var tone = NativeTextTone.plain
     private var contentOrigin = FeedContentOrigin.context
@@ -25,11 +26,18 @@ struct NativeFeedRenderer {
     private let purple = FeedPalette.purple
     private let blue = FeedPalette.blue
     private let green = FeedPalette.green
-    init(size: CGFloat, analyses: [String: PythonAnalysis]) { self.size = size; self.analyses = analyses }
+    private let project: URL?
+    init(size: CGFloat, analyses: [String: PythonAnalysis], project: URL? = nil) {
+        self.size = size; self.analyses = analyses; self.project = project
+    }
 
     mutating func render(_ record: StreamRecord) -> [NativeFeedBlock] {
         contentOrigin = FeedContentOrigin(record: record)
         renderContent(record)
+        if !linkedImages.isEmpty {
+            var shown = Set(blocks.compactMap { if case .image(let image) = $0 { return image.source }; return nil })
+            for image in linkedImages where shown.insert(image.source).inserted { blocks.append(.image(image)) }
+        }
         trimPresentation()
         applyContentOrigin()
         return blocks
@@ -41,12 +49,19 @@ struct NativeFeedRenderer {
         let time = Self.clock.string(from: record.time)
         let heading = record.queuedStatus != nil ? "Queued Chat" : record.kind == "Agent" ? "Assistant" : record.kind == "File change" ? "Project changes" : record.kind == "Tool" ? contentOrigin.title : record.kind
         blocks.append(.header(heading, time, contentOrigin == .error ? .error : ["Command", "Code", "File change"].contains(record.kind) ? .command : tone, size))
+        if record.kind == StreamKind.image.rawValue {
+            blocks.append(.image(NativeImageReference(source: record.text, title: "Generated image")))
+            return
+        }
         if record.isFinalResponse == true {
+            if let json = NativeJSON.parseEmbedded(record.text), NativeImageReference.containsImage(json) {
+                renderJSON(json, source: record.text); return
+            }
             markdown(record.text); flush(); return
         }
         let snippets = record.python ?? (record.kind == "Command" ? PythonSnippetExtractor.extract(from: record.text) : [])
         if !snippets.isEmpty { for snippet in snippets { code(snippet.source, language: "python") }; return }
-        if let image = NativeImageReference.detect(record.text) { blocks.append(.image(image)); return }
+        if let image = standaloneImage(record.text) { blocks.append(.image(image)); return }
         let raw = record.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let json = NativeJSON.parseEmbedded(raw) { renderJSON(json, source: raw); return }
         if let newline = raw.firstIndex(of: "\n"), let json = NativeJSON.parseEmbedded(String(raw[raw.index(after: newline)...])) {
@@ -66,12 +81,19 @@ struct NativeFeedRenderer {
     // Rendering runs for the live row on every streaming flush. Compile each
     // pattern once instead of once per line.
     private static let htmlStart = try! NSRegularExpression(pattern: #"^\s*(?:<!doctype\s+html|<(?:html|head|body|main|article|section|div|style|table|svg|form|h[1-6]|p)(?:\s|>))"#, options: .caseInsensitive)
-    private static let imagePattern = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)]+)\)"#)
+    // Skip code spans. A destination may contain spaces or parentheses, as
+    // in a Finder filename, or use Markdown's angle-bracket and title syntax.
+    private static let markdownLink = #"\[([^\]]*)\]\((<[^>]+>|(?:[^()\\]++|\\.|\((?:[^()\\]++|\\.|\([^()]*+\))*+\))++)\)"#
+    private static let imagePattern = try! NSRegularExpression(pattern: #"`[^`]+`|(?<!\\)!"# + markdownLink)
+    private static let imageTitle = try! NSRegularExpression(pattern: #"\s+(?:"[^"]*"|'[^']*')$"#)
     private static let headingPattern = try! NSRegularExpression(pattern: #"^(#{1,6})\s+(.+)$"#)
     private static let tableDivider = try! NSRegularExpression(pattern: #"^\|?\s*:?-{3,}"#)
     private static let listPattern = try! NSRegularExpression(pattern: #"^\s*(?:[-*+]\s+|\d+\.\s+)(.*)$"#)
-    private static let inlinePattern = try! NSRegularExpression(pattern: #"`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|\[[^\]]+\]\([^)]+\)"#)
-    private static let linkPattern = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(([^)]+)\)"#)
+    private static let inlinePattern = try! NSRegularExpression(pattern:
+        #"`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|(?<![\\!])"# + markdownLink +
+        #"|(?i:\b(?:https?://|file:///|www\.)[^\s<>`]+)"#)
+    private static let standalonePath = try! NSRegularExpression(pattern:
+        #"^(?:/(?!/)|~/|\.\.?/|file:///|sandbox:/)[^`\t\n]+\.[\p{L}\d]{1,16}(?::\d+(?::\d+)?|#L\d+)?$"#)
     private static let codeTokens = try! NSRegularExpression(pattern: #"("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(\b(?:true|false|null|const|let|var|function|return|if|else|for|in|of|class|import|from|export|async|await|def|print|struct|func|guard|nil|try|throw|as|with|None|True|False)\b)|(\b\d+(?:\.\d+)?\b)|(//[^\n]*|#[^\n]*)"#)
     private struct ParagraphKey: Hashable { let indent, spacing, lineHeight, tab: CGFloat; let code: Bool }
     private static var paragraphs: [ParagraphKey: NSParagraphStyle] = [:]
@@ -286,11 +308,10 @@ struct NativeFeedRenderer {
                 else { code(snippet, language: language) }
             } else if let json = NativeJSON.parseEmbedded(trimmed), NativeImageReference.containsImage(json) {
                 flush(); renderJSON(json, source: trimmed)
-            } else if let match = firstMatch(Self.imagePattern, line) {
-                inline((line as NSString).substring(to: match.range.location)); flush()
-                let destination = (line as NSString).substring(with: match.range(at: 2)).trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
-                if var image = NativeImageReference.detect(destination, typed: true) { image.title = (line as NSString).substring(with: match.range(at: 1)); blocks.append(.image(image)) }
-                inline((line as NSString).substring(from: NSMaxRange(match.range))); text("\n")
+            } else if line.contains("!["), renderImages(in: line) {
+                text("\n")
+            } else if (tone == .user || contentOrigin == .generated), let image = standaloneImage(trimmed) {
+                flush(); blocks.append(.image(image))
             } else if isHTML(trimmed) {
                 flush(); var html = [line]; i += 1
                 while i < lines.count && !lines[i].isEmpty { html.append(lines[i]); i += 1 }
@@ -320,22 +341,89 @@ struct NativeFeedRenderer {
             i += 1
         }
     }
+    private func standaloneImage(_ source: String) -> NativeImageReference? {
+        guard let image = NativeImageReference.detect(source) else { return nil }
+        // Plain image paths in prose use the same escaping as Markdown links.
+        // Attachment events and JSON paths already contain literal filenames.
+        guard image.source.contains("%") || image.source.hasPrefix("sandbox:") else { return image }
+        return NativeImageReference.markdown(image.source, title: image.title, project: project)
+    }
+
+    private mutating func renderImages(in line: String) -> Bool {
+        let ns = line as NSString
+        var start = 0
+        for match in Self.imagePattern.matches(in: line, range: NSRange(location: 0, length: ns.length)) {
+            guard match.range(at: 1).location != NSNotFound else { continue }
+            let destination = linkDestination(ns.substring(with: match.range(at: 2)))
+            let label = ns.substring(with: match.range(at: 1))
+            guard let image = NativeImageReference.markdown(destination, title: label, project: project) else { continue }
+            inline(ns.substring(with: NSRange(location: start, length: match.range.location - start)))
+            flush(); blocks.append(.image(image))
+            start = NSMaxRange(match.range)
+        }
+        guard start > 0 else { return false }
+        inline(ns.substring(from: start))
+        return true
+    }
+    private func linkDestination(_ raw: String) -> String {
+        var destination = raw.trimmingCharacters(in: .whitespaces)
+        if let title = firstMatch(Self.imageTitle, destination) {
+            destination = (destination as NSString).substring(to: title.range.location)
+        }
+        if destination.hasPrefix("<"), destination.hasSuffix(">") { destination = String(destination.dropFirst().dropLast()) }
+        return destination.replacingOccurrences(of: #"\("#, with: "(").replacingOccurrences(of: #"\)"#, with: ")")
+    }
     private func firstMatch(_ regex: NSRegularExpression, _ source: String) -> NSTextCheckingResult? {
         regex.firstMatch(in: source, range: NSRange(location: 0, length: (source as NSString).length))
     }
+    private mutating func link(_ label: String, to destination: String, font: NSFont) {
+        guard let url = FeedLink(destination)?.url(in: project) else {
+            text(label, font: font)
+            return
+        }
+        let at = buffer.length
+        let display = label.isEmpty ? (url.lastPathComponent.isEmpty ? destination : url.lastPathComponent) : label
+        text(display, font: font, color: blue)
+        buffer.addAttributes([.link: url, .underlineStyle: NSUnderlineStyle.single.rawValue],
+                             range: NSRange(location: at, length: buffer.length - at))
+        if tone == .user || contentOrigin == .generated,
+           let image = NativeImageReference.linkedFile(url, title: label) {
+            linkedImages.append(image)
+        }
+    }
+
     private mutating func inline(_ source: String, font: NSFont? = nil) {
         let chosen = font ?? self.font, ns = source as NSString
+        // Keep names with spaces and underscores intact when the entire line
+        // is an explicit path. Don't guess where a path inside a sentence ends.
+        if contentOrigin == .generated, source.contains("/"), !source.contains("]("),
+           firstMatch(Self.standalonePath, source) != nil {
+            link(source, to: source, font: chosen)
+            return
+        }
         var start = 0
         for match in Self.inlinePattern.matches(in: source, range: NSRange(location: 0, length: ns.length)) {
             text(ns.substring(with: NSRange(location: start, length: match.range.location - start)), font: chosen)
             let token = ns.substring(with: match.range)
             if token.hasPrefix("`") { text(String(token.dropFirst().dropLast()), font: mono, color: purple) }
-            else if token.hasPrefix("**") || token.hasPrefix("__") { text(String(token.dropFirst(2).dropLast(2)), font: InterfaceStyle.isMatrix ? .monospacedSystemFont(ofSize: chosen.pointSize, weight: .bold) : .systemFont(ofSize: chosen.pointSize, weight: .semibold)) }
-            else if token.hasPrefix("["), let link = firstMatch(Self.linkPattern, token) {
-                let part = token as NSString, label = part.substring(with: link.range(at: 1)), destination = part.substring(with: link.range(at: 2))
-                let at = buffer.length; text(label, font: chosen, color: blue)
-                if let url = URL(string: destination) { buffer.addAttributes([.link: url, .underlineStyle: NSUnderlineStyle.single.rawValue], range: NSRange(location: at, length: (label as NSString).length)) }
-            } else { text(String(token.dropFirst().dropLast()), font: NSFontManager.shared.convert(chosen, toHaveTrait: .italicFontMask)) }
+            else if token.hasPrefix("[") {
+                let label = ns.substring(with: match.range(at: 1))
+                let destination = linkDestination(ns.substring(with: match.range(at: 2)))
+                link(label, to: destination, font: chosen)
+            } else if token.hasPrefix("*") || token.hasPrefix("_") {
+                let strong = token.hasPrefix("**") || token.hasPrefix("__")
+                let count = strong ? 2 : 1
+                let emphasis = strong
+                    ? (InterfaceStyle.isMatrix ? NSFont.monospacedSystemFont(ofSize: chosen.pointSize, weight: .bold) : NSFont.systemFont(ofSize: chosen.pointSize, weight: .semibold))
+                    : NSFontManager.shared.convert(chosen, toHaveTrait: .italicFontMask)
+                inline(String(token.dropFirst(count).dropLast(count)), font: emphasis)
+            } else if let address = FeedLink.addressDetector?.firstMatch(in: token, range: NSRange(location: 0, length: match.range.length)),
+                      address.range.location == 0 {
+                // Detect sentence punctuation before applying emphasis to URL underscores.
+                let addressText = (token as NSString).substring(with: address.range)
+                link(addressText, to: addressText, font: chosen)
+                text((token as NSString).substring(from: NSMaxRange(address.range)), font: chosen)
+            } else { text(token, font: chosen) }
             start = NSMaxRange(match.range)
         }
         text(ns.substring(from: start), font: chosen)

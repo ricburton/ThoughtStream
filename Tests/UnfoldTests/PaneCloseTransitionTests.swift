@@ -14,11 +14,13 @@ final class PaneCloseTransitionTests: XCTestCase {
         let chats = ["Plan the trip", "Closing this chat", "Build the prototype"].map {
             Session(project: root, title: $0, storageRoot: root)
         }
+        chats[0].report(.user, "A question about the trip")
+        chats[0].report(.prose, "The train leaves in ten minutes. This chat remains visible during dismissal.")
         let workspace = WorkspaceWindow(restoredSessions: chats,
             stateStore: WorkspaceStateStore(url: root.appendingPathComponent("workspace.json")))
         let window = try XCTUnwrap(workspace.window)
         defer { workspace.stopAll(); window.close(); try? FileManager.default.removeItem(at: root) }
-        window.setContentSize(NSSize(width: 1280, height: 760))
+        window.setContentSize(NSSize(width: paneTestWindowWidth(atLeast: 1280), height: 760))
         workspace.arrangePanes(as: .columns)
         let content = try XCTUnwrap(window.contentView)
         @MainActor func columns(_ node: NSViewController) -> [ChatColumn] {
@@ -32,10 +34,22 @@ final class PaneCloseTransitionTests: XCTestCase {
         content.layoutSubtreeIfNeeded()
         try await Task.sleep(nanoseconds: 50_000_000)
 
+        if let path = ProcessInfo.processInfo.environment["THOUGHTSTREAM_PANE_PREVIEW"] {
+            let capture = try XCTUnwrap(PaneCloseTransition.capture([(panes[0].columnID, panes[0].view)], in: content))
+            let picture = try XCTUnwrap(capture.subviews.first as? PaneTransitionPicture)
+            let bitmap = try XCTUnwrap(panes[0].view.bitmapImageRepForCachingDisplay(in: panes[0].view.bounds))
+            let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext)
+            try XCTUnwrap(picture.layer).render(in: context)
+            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + "/captured.png"))
+            let surface = panes[0].view
+            let original = try XCTUnwrap(surface.bitmapImageRepForCachingDisplay(in: surface.bounds))
+            surface.cacheDisplay(in: surface.bounds, to: original)
+            try original.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + "/original.png"))
+        }
         workspace.closePane(panes[1])
         let transition = try XCTUnwrap(descendants(content).compactMap { $0 as? PaneCloseTransition }.first)
         let pictures = transition.subviews.compactMap { $0 as? PaneTransitionPicture }
-        XCTAssertEqual(pictures.count, 3)
+        guard pictures.count == 3 else { return XCTFail("Expected three visible panes, got \(pictures.count)") }
         XCTAssertNil(transition.hitTest(.zero))
         XCTAssertEqual(columns(try XCTUnwrap(window.contentViewController)).count, 2)
         let targetLeft = transition.convert(panes[0].view.bounds, from: panes[0].view)

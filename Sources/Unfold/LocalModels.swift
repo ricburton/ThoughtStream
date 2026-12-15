@@ -289,7 +289,7 @@ extension Notification.Name {
 /// What is available on this Mac right now, shared by every pane and chat.
 @MainActor
 final class LocalModelRegistry {
-    static let shared = LocalModelRegistry()
+    static let shared = LocalModelRegistry(savedKey: { SavedAPIKey(server: $0) })
     static let offlineFallbackKey = "thoughtstream.local.offlineFallback"
     static let contextLengthKey = "thoughtstream.local.contextLength"
     static let contextLengths = [4_096, 8_192, 16_384, 32_768, 65_536, 131_072]
@@ -303,18 +303,27 @@ final class LocalModelRegistry {
     private let canStartRuntime: (LocalRuntime) -> Bool
     private let defaults: UserDefaults
     private let credentials: LocalEndpointCredentials
+    private let savedKey: (@MainActor (LocalRuntime) -> OpenRouterCredentialStoring)?
     private let load: @MainActor (LocalModel) async throws -> LocalModel
     private var starting: [String: Task<Bool, Never>] = [:]
     private var loading: [String: Task<LocalModel, Error>] = [:]
 
     init(defaults: UserDefaults = .standard,
          credentials: LocalEndpointCredentials = .shared,
+         savedKey: (@MainActor (LocalRuntime) -> OpenRouterCredentialStoring)? = nil,
          discover: (@Sendable () async -> [LocalRuntimeStatus])? = nil,
          start: (@MainActor (LocalRuntime) async -> Bool)? = nil,
          canStart: ((LocalRuntime) -> Bool)? = nil,
          load: (@MainActor (LocalModel) async throws -> LocalModel)? = nil) {
         self.defaults = defaults
         self.credentials = credentials
+        self.savedKey = savedKey
+        if let savedKey {
+            // A key that cannot be read is entered again on the server's row.
+            for runtime in LocalRuntime.all(defaults: defaults) where runtime.isCustomEndpoint && credentials.key(for: runtime) == nil {
+                if let key = try? savedKey(runtime).load() { try? credentials.set(key, for: runtime) }
+            }
+        }
         self.discover = discover
         self.start = start ?? { await LocalRuntimeLauncher.start($0) }
         canStartRuntime = canStart ?? { LocalRuntimeLauncher.canStart($0) }
@@ -336,7 +345,7 @@ final class LocalModelRegistry {
         guard let runtime = LocalRuntime.custom(address) else {
             throw LocalModelClient.error("Enter an HTTP or HTTPS server address without a username, password, query, or fragment.")
         }
-        try credentials.set(apiKey, for: runtime)
+        try setKey(apiKey, for: runtime)
         var saved = defaults.stringArray(forKey: LocalRuntime.customEndpointsKey) ?? []
         if !saved.contains(where: { LocalRuntime.custom($0)?.baseURL == runtime.baseURL }) { saved.append(runtime.baseURL.absoluteString) }
         defaults.set(saved, forKey: LocalRuntime.customEndpointsKey)
@@ -345,8 +354,21 @@ final class LocalModelRegistry {
     }
 
     func setAPIKey(_ key: String?, for runtime: LocalRuntime) throws {
-        try credentials.set(key, for: runtime)
+        try setKey(key, for: runtime)
         invalidateRefresh()
+    }
+
+    /// The key in use and its Keychain item change together, or not at all.
+    private func setKey(_ key: String?, for runtime: LocalRuntime) throws {
+        let previous = credentials.key(for: runtime)
+        try credentials.set(key, for: runtime)
+        guard let store = savedKey?(runtime) else { return }
+        do {
+            if let key = credentials.key(for: runtime) { try store.save(key) } else { try store.remove() }
+        } catch {
+            try? credentials.set(previous, for: runtime)
+            throw error
+        }
     }
 
     func hasAPIKey(for runtime: LocalRuntime) -> Bool { credentials.key(for: runtime) != nil }
@@ -354,6 +376,7 @@ final class LocalModelRegistry {
     func removeEndpoint(_ runtime: LocalRuntime) {
         guard runtime.isCustomEndpoint else { return }
         credentials.remove(runtime)
+        try? savedKey?(runtime).remove()
         let saved = (defaults.stringArray(forKey: LocalRuntime.customEndpointsKey) ?? [])
             .filter { LocalRuntime.custom($0)?.baseURL != runtime.baseURL }
         defaults.set(saved, forKey: LocalRuntime.customEndpointsKey)

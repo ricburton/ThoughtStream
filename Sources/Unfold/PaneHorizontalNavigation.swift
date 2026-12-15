@@ -20,9 +20,13 @@ final class PaneHorizontalNavigation: NSView {
 
     func update(visible: NSRect, contentWidth: CGFloat) {
         let range = max(0, contentWidth - visible.width)
+        let proportion = contentWidth > 0 ? min(1, visible.width / contentWidth) : 1
+        let value = range > 0 ? Double(min(1, max(0, visible.minX / range))) : 0
+        guard scroller.isEnabled != (range > 0.5) || scroller.knobProportion != proportion ||
+                scroller.doubleValue != value else { return }
         scroller.isEnabled = range > 0.5
-        scroller.knobProportion = contentWidth > 0 ? min(1, visible.width / contentWidth) : 1
-        scroller.doubleValue = range > 0 ? Double(min(1, max(0, visible.minX / range))) : 0
+        scroller.knobProportion = proportion
+        scroller.doubleValue = value
         scroller.needsDisplay = true
     }
 

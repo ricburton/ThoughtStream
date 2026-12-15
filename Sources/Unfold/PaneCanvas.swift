@@ -3,7 +3,8 @@ import QuartzCore
 
 /// The pane area. Panes share the visible space until they reach the adaptive
 /// minimum; after that the canvas grows and scrolls instead of refusing a split
-/// or forcing the window larger. A bigger window gives every pane more room.
+/// or forcing the window larger. A bigger window gives every pane more room;
+/// a narrower one keeps the column widths it had and scrolls sideways.
 @MainActor
 final class PaneCanvasController: NSViewController {
     private(set) var layout: PaneLayoutController?
@@ -17,7 +18,6 @@ final class PaneCanvasController: NSViewController {
     private var scrollGesture = PaneScrollGesture()
     private var fitting = false
     private var fitScheduled = false
-    private var fittedViewport = NSSize.zero
     private var fittedMinimum = NSSize.zero
     private var closeTransition: PaneCloseTransition?
     var onHorizontalScroll: ((CGFloat) -> Void)?
@@ -26,11 +26,28 @@ final class PaneCanvasController: NSViewController {
     var hasCustomSizing = false
     /// Allow rebalanced columns to occupy less than the viewport.
     var usesCompactColumnSizing = false
+    /// The pane-area width the columns were laid out for before the window
+    /// narrowed. While it exceeds the pane area, columns keep that layout and
+    /// the canvas scrolls sideways instead of squeezing every chat.
+    var heldLayoutWidth: CGFloat = 0
+    private var heldBeforeFullScreen: CGFloat?
+    private var leavingFullScreen = false
+    private var fittedWindowWidth: CGFloat = 0
+    private var fittedLayoutWidth: CGFloat = 0
 
-    /// The area panes are laid out for; the canvas itself may be larger.
+    /// The visible pane area; the canvas itself may be larger.
     var viewport: NSSize { isViewLoaded ? scroll.contentSize : .zero }
+    /// The area columns are sized for: the viewport, or the wider area a
+    /// narrowed window is still holding.
+    var layoutViewport: NSSize { layoutSize(for: viewport) }
     var canvasSize: NSSize { document.frame.size }
     var visibleRect: NSRect { scroll.documentVisibleRect }
+    /// Tiled half-screen windows show two chats, regardless of how many are open.
+    /// Allow a small margin for the system's window tiling gaps.
+    var usesTwoColumnViewport: Bool {
+        guard let window = view.window, let screen = window.screen else { return false }
+        return window.frame.width <= screen.visibleFrame.width / 2 + 20
+    }
     var overflows: (horizontal: Bool, vertical: Bool) {
         (document.frame.width > viewport.width + 0.5, document.frame.height > viewport.height + 0.5)
     }
@@ -68,8 +85,11 @@ final class PaneCanvasController: NSViewController {
         boundsObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
             object: scroll.contentView, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.cancelCloseTransition()
-                self?.refreshOverflow()
+                // fit() refreshes once at the final frame. The intermediate
+                // scroll positions could mount the wrong set of panes.
+                guard let self, !self.fitting else { return }
+                self.cancelCloseTransition()
+                self.refreshOverflow()
             }
         }
     }
@@ -109,11 +129,13 @@ final class PaneCanvasController: NSViewController {
             layout.view.removeFromSuperview(); layout.removeFromParent()
         }
         layout = controller
-        fittedViewport = .zero
+        fittedLayoutWidth = 0
         guard let controller else {
             minimumCanvasSize = .zero
             hasCustomSizing = false
             usesCompactColumnSizing = false
+            heldLayoutWidth = 0
+            heldBeforeFullScreen = nil
             document.setFrameSize(view.bounds.size)
             scroll.frame = view.bounds
             horizontalNavigation.isHidden = true
@@ -123,7 +145,7 @@ final class PaneCanvasController: NSViewController {
         controller.beginManualResize = { [weak self, weak controller] in
             guard let self else { return }
             self.hasCustomSizing = true
-            controller?.paneMinimum = self.manualPaneMinimum(for: self.viewport)
+            controller?.paneMinimum = self.manualPaneMinimum(for: self.layoutViewport)
         }
         controller.requestCanvasExtent = { [weak self] vertical, extent in
             guard let self, extent.isFinite, extent > 0 else { return }
@@ -138,7 +160,7 @@ final class PaneCanvasController: NSViewController {
         }
         controller.columnFillWidth = { [weak self] in
             guard let self, !self.usesCompactColumnSizing else { return 0 }
-            return self.viewport.width
+            return self.layoutViewport.width
         }
         addChild(controller)
         controller.view.translatesAutoresizingMaskIntoConstraints = true
@@ -179,8 +201,7 @@ final class PaneCanvasController: NSViewController {
         })
         closeTransition = captured
         view.addSubview(captured)
-        let livePanes = Dictionary(uniqueKeysWithValues: remaining.map { ($0.columnID, $0.view) })
-        captured.animate(closing: id, to: destinations, livePanes: livePanes) { [weak self, weak captured] in
+        captured.animate(closing: id, to: destinations) { [weak self, weak captured] in
             if self?.closeTransition === captured { self?.closeTransition = nil }
         }
     }
@@ -199,21 +220,28 @@ final class PaneCanvasController: NSViewController {
             minimumCanvasSize.width = 0
             hasCustomSizing = minimumCanvasSize.height > 0
         }
-        fit()
-        layout.balance()
+        layout.equalizeWeights()
+        fit(forceLayout: true)
     }
 
     func shrinkColumnsToMinimum() {
         guard let layout else { return }
         cancelCloseTransition()
+        // Rebalance sizes columns for the window as it is now.
+        heldLayoutWidth = 0
+        // Two side-by-side chats share the full viewport, including on resize.
+        if layout.columnCount == 2 && layout.snapshot.ids.count == 2 {
+            balanceToFit()
+            return
+        }
         usesCompactColumnSizing = true
         hasCustomSizing = true
         minimumCanvasSize.width = 0
         let inset = InterfaceStyle.hasRoundedPanes ? PaneSurface.inset : 0
-        let width = PaneLayout.rebalancedColumnWidth(viewport: viewport, paneInset: inset) + 2 * inset
+        let width = usesTwoColumnViewport ? (viewport.width - 1) / 2
+            : PaneLayout.rebalancedColumnWidth(viewport: viewport, paneInset: inset) + 2 * inset
         _ = layout.preserveWidths(Dictionary(uniqueKeysWithValues: layout.snapshot.ids.map { ($0, width) }))
-        fit()
-        layout.restoreFractions()
+        fit(forceLayout: true)
     }
 
     /// Size the canvas for the current pane area and tell the tree how small
@@ -238,7 +266,54 @@ final class PaneCanvasController: NSViewController {
         return minimum
     }
 
-    func fit() {
+    /// The size to lay columns out for when `visible` is the pane area.
+    private func layoutSize(for visible: NSSize) -> NSSize {
+        if usesTwoColumnViewport { return visible }
+        guard let layout, heldLayoutWidth > visible.width + 0.5 else { return visible }
+        let columns = layout.columnCount
+        guard columns > 1 else { return visible }
+        var width = heldLayoutWidth
+        // Automatically sized columns stop holding at the width of the pane
+        // area, so a narrow window still shows one whole chat at a time.
+        if !(hasCustomSizing && minimumCanvasSize.width > 0) {
+            let lanes = usesCompactColumnSizing ? PaneLayout.rebalancedColumnCount
+                : min(columns, PaneLayout.visibleColumnsBeforeScrolling)
+            width = min(width, visible.width * CGFloat(lanes))
+        }
+        return NSSize(width: width, height: visible.height)
+    }
+
+    /// A narrower window holds the width its columns were laid out for. Other
+    /// causes of a narrower pane area, such as the sidebar, still resize them.
+    private func trackWindowWidth(columns: Int) {
+        guard let window = view.window else { return }
+        let width = window.frame.width
+        defer { fittedWindowWidth = width }
+        // A single chat always follows the window.
+        if columns <= 1 { heldLayoutWidth = 0; return }
+        // A window that is not on screen yet is still being restored.
+        guard window.isVisible, !leavingFullScreen else { return }
+        if width < fittedWindowWidth - 0.5, fittedLayoutWidth > 0 {
+            heldLayoutWidth = max(heldLayoutWidth, fittedLayoutWidth)
+        } else if heldLayoutWidth <= view.bounds.width + 0.5 {
+            heldLayoutWidth = 0
+        }
+    }
+
+    /// Leaving full screen returns to the layout from before it, instead of
+    /// holding the full-screen column widths in the smaller window.
+    func windowWillEnterFullScreen() { heldBeforeFullScreen = heldLayoutWidth }
+    func windowWillExitFullScreen() { leavingFullScreen = true }
+    func windowDidExitFullScreen() {
+        if let held = heldBeforeFullScreen { heldLayoutWidth = held }
+        heldBeforeFullScreen = nil
+        leavingFullScreen = true
+        fit()
+        leavingFullScreen = false
+    }
+    func windowDidFailToExitFullScreen() { leavingFullScreen = false }
+
+    func fit(forceLayout: Bool = false) {
         guard let layout, !fitting else { return }
         let available = view.bounds.size
         guard available.width > 0, available.height > 0 else { return }
@@ -247,8 +322,14 @@ final class PaneCanvasController: NSViewController {
         defer { fitting = false }
         let inset = InterfaceStyle.hasRoundedPanes ? PaneSurface.inset : 0
         let columnCount = layout.columnCount
+        trackWindowWidth(columns: columnCount)
         func minimumSizeForViewport(_ viewport: NSSize) -> NSSize {
             var minimum = PaneLayout.adaptiveMinimum(viewport: viewport, paneInset: inset)
+            if usesTwoColumnViewport {
+                let lanes = CGFloat(min(2, columnCount))
+                minimum.width = max(1, (viewport.width - (lanes - 1)) / lanes - 2 * inset)
+                return minimum
+            }
             if usesCompactColumnSizing {
                 minimum.width = PaneLayout.rebalancedColumnWidth(viewport: viewport, paneInset: inset)
                 return minimum
@@ -259,12 +340,15 @@ final class PaneCanvasController: NSViewController {
             }
             return minimum
         }
-        let preferred = minimumSizeForViewport(available)
+        let layoutAvailable = layoutSize(for: available)
+        let preferred = minimumSizeForViewport(layoutAvailable)
         // After a divider drag the measured widths, rather than the initial
         // five-across preference, determine how much horizontal room is needed.
         let preservesMeasuredWidths = hasCustomSizing && minimumCanvasSize.width > 0
-        let navigationMinimum = preservesMeasuredWidths ? manualPaneMinimum(for: available) : preferred
-        let needsNavigation = max(minimumCanvasSize.width, layout.minimumSize(paneMinimum: navigationMinimum).width) > available.width + 0.5
+        let navigationMinimum = preservesMeasuredWidths && !usesTwoColumnViewport
+            ? manualPaneMinimum(for: layoutAvailable) : preferred
+        let needsNavigation = max(usesCompactColumnSizing ? 0 : layoutAvailable.width, minimumCanvasSize.width,
+            layout.minimumSize(paneMinimum: navigationMinimum).width) > available.width + 0.5
         let footerHeight: CGFloat = needsNavigation ? min(PaneHorizontalNavigation.height, available.height) : 0
         horizontalNavigation.isHidden = !needsNavigation
         let navigationFrame = NSRect(x: 0, y: 0, width: available.width, height: footerHeight)
@@ -273,22 +357,24 @@ final class PaneCanvasController: NSViewController {
                                  height: available.height - footerHeight)
         if scroll.frame != scrollFrame { scroll.frame = scrollFrame }
         let viewport = viewport
-        let minimum = minimumSizeForViewport(viewport)
+        // Columns keep the width a narrowed window held; rows follow its height.
+        let layoutViewport = layoutSize(for: viewport)
+        let minimum = minimumSizeForViewport(layoutViewport)
         // Five-across is the automatic sizing preference, not a divider lock.
-        let manualMinimum = manualPaneMinimum(for: viewport)
-        layout.paneMinimum = hasCustomSizing ? manualMinimum : minimum
-        if usesCompactColumnSizing { layout.paneMinimum?.width = manualMinimum.width }
+        let manualMinimum = manualPaneMinimum(for: layoutViewport)
+        layout.paneMinimum = hasCustomSizing && !usesTwoColumnViewport ? manualMinimum : minimum
+        if usesCompactColumnSizing && !usesTwoColumnViewport { layout.paneMinimum?.width = manualMinimum.width }
         var needed = layout.minimumSize(paneMinimum: minimum)
         if preservesMeasuredWidths { needed.width = layout.minimumSize.width }
-        let size = NSSize(width: max(usesCompactColumnSizing ? 0 : viewport.width, ceil(needed.width), minimumCanvasSize.width),
+        let size = NSSize(width: max(usesCompactColumnSizing ? 0 : layoutViewport.width, ceil(needed.width), minimumCanvasSize.width),
                           height: max(viewport.height, ceil(needed.height), minimumCanvasSize.height))
         let documentSize = NSSize(width: max(viewport.width, size.width), height: size.height)
         let changed = document.frame.size != documentSize || layout.view.frame.size != size || minimum != fittedMinimum
         if document.frame.size != documentSize { document.setFrameSize(documentSize) }
         let frame = NSRect(origin: .zero, size: size)
         if layout.view.frame != frame { layout.view.frame = frame }
-        fittedViewport = viewport; fittedMinimum = minimum
-        if changed || !layout.isArranged { layout.restoreFractions() }
+        fittedMinimum = minimum; fittedLayoutWidth = layoutViewport.width
+        if forceLayout || changed || !layout.isArranged { layout.restoreFractions() }
         scrollTo(scroll.contentView.bounds.origin, animated: false)
         refreshOverflow()
     }
@@ -300,8 +386,13 @@ final class PaneCanvasController: NSViewController {
 
     private func scrollTo(_ requested: NSPoint, animated: Bool) {
         let origin = clamp(requested)
-        guard origin != scroll.contentView.bounds.origin else { return }
-        if animated, view.window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        let start = scroll.contentView.bounds.origin
+        guard origin != start else { return }
+        let animate = animated && view.window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // Panning across a large project would build and typeset the chats
+        // along the way. For distant jumps fade directly to the destination.
+        let distant = abs(origin.x - start.x) > 2 * viewport.width || abs(origin.y - start.y) > 2 * viewport.height
+        if animate && !distant {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.22
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
@@ -309,6 +400,13 @@ final class PaneCanvasController: NSViewController {
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
         } else {
+            if animate {
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = 0.15
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                scroll.contentView.layer?.add(fade, forKey: "paneJump")
+            }
             scroll.contentView.scroll(to: origin)
             scroll.reflectScrolledClipView(scroll.contentView)
         }
@@ -358,20 +456,23 @@ final class PaneCanvasController: NSViewController {
         guard let layout else { edges.values.forEach { $0.isHidden = true }; return }
         let visible = scroll.documentVisibleRect
         horizontalNavigation.update(visible: visible, contentWidth: document.frame.width)
-        let centers = layout.paneViews.map { document.convert($0.bounds, from: $0) }.map { NSPoint(x: $0.midX, y: $0.midY) }
-        let counts: [PaneCanvasEdge: Int] = [
-            .left: centers.filter { $0.x < visible.minX }.count,
-            .right: centers.filter { $0.x > visible.maxX }.count,
-            .top: centers.filter { $0.y < visible.minY }.count,
-            .bottom: centers.filter { $0.y > visible.maxY }.count
-        ]
+        // Horizontal navigation uses the scroller. Only compute pane positions
+        // when there could actually be a row above or below the viewport.
+        var above = 0, below = 0
+        if document.frame.height > visible.height + 0.5 {
+            for host in layout.paneViews {
+                let y = document.convert(host.bounds, from: host).midY
+                if y < visible.minY { above += 1 }
+                if y > visible.maxY { below += 1 }
+            }
+        }
         let bounds = scroll.frame
         for (edge, button) in edges {
             if edge == .left || edge == .right {
                 button.isHidden = true
                 continue
             }
-            let count = counts[edge] ?? 0
+            let count = edge == .top ? above : below
             button.isHidden = count == 0
             guard count > 0 else { continue }
             button.count = count

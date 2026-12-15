@@ -14,7 +14,8 @@ final class ColumnFillTests: XCTestCase {
         defer { InterfaceStyle.current = originalStyle }
         for style in [InterfaceStyle.standard, .roundedPanes] {
             InterfaceStyle.current = style
-            for width: CGFloat in [860, 1450] {
+            let narrow = paneTestWindowWidth(atLeast: 860)
+            for width: CGFloat in [narrow, max(1450, narrow + 100)] {
                 let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: root) }
                 let sessions = (0..<4).map { Session(project: root, title: "Chat \($0)", storageRoot: root) }
@@ -62,7 +63,7 @@ final class ColumnFillTests: XCTestCase {
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentViewController = canvas
-        window.setContentSize(NSSize(width: 1200, height: 900))
+        window.setContentSize(NSSize(width: paneTestWindowWidth(atLeast: 1200), height: 900))
         defer { window.close() }
         let store = Dictionary(uniqueKeysWithValues: columns.map { ($0.columnID, $0) })
         let six = PaneLayoutController(layout: PaneLayout.arranged(ids, as: .columns)!, columns: store,

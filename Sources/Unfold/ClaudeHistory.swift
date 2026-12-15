@@ -89,6 +89,9 @@ enum ClaudeHistory {
                 let suffix = ":\(index)"
                 switch block["type"] as? String {
                 case "text": if role == "user" { append(.user, block["text"] as? String ?? "", suffix: suffix) }
+                case "image" where role == "user":
+                    // Preserve the image alongside its prompt, in content order.
+                    append(.user, Session.pretty(block), suffix: suffix)
                 case "tool_use":
                     let input = block["input"] as? [String: Any] ?? [:]
                     if block["name"] as? String == "Bash" {

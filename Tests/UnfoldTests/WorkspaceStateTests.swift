@@ -144,7 +144,7 @@ final class WorkspaceStateTests: XCTestCase {
         XCTAssertEqual(panes[0].stream.viewState.searchQuery, "conversation")
         // A narrow window may clamp the requested 63:37 split at a pane's
         // native minimum. Giving it room must recover the saved proportions.
-        window.setContentSize(NSSize(width: 1400, height: 900))
+        window.setContentSize(NSSize(width: paneTestWindowWidth(atLeast: 1400), height: 900))
         window.contentView?.layoutSubtreeIfNeeded()
         let fraction = panes[0].view.frame.width / (panes[0].view.frame.width + panes[1].view.frame.width)
         XCTAssertEqual(fraction, 0.63, accuracy: 0.02)
@@ -243,7 +243,7 @@ final class WorkspaceStateTests: XCTestCase {
         let sessions = (0..<5).map { Session(project: root, title: "Chat \($0)", storageRoot: root) }
         let workspace = WorkspaceWindow(restoredSessions: sessions, stateStore: store)
         defer { workspace.stopAll(); workspace.window?.close() }
-        workspace.window?.setContentSize(NSSize(width: 1400, height: 1000))
+        workspace.window?.setContentSize(NSSize(width: paneTestWindowWidth(atLeast: 1400), height: 1000))
         workspace.arrangePanes(as: .grid)
         let regions = columns(workspace)
         for (index, region) in regions.enumerated() { region.prompt.string = "Draft \(index)" }

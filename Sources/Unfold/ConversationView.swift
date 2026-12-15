@@ -7,6 +7,9 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     var onRetryQueuedChat: (() -> Void)?
     var onCancelQueuedChat: ((UUID) -> Void)?
     var onAnswerQueuedChatLocally: ((UUID) -> Void)?
+    var onOpenImage: ((NativeImageReference, NSImage) -> Void)?
+    var linkOpener = FeedLinkOpener()
+    let images = ConversationImages()
     let transcript: NSTextView
     private var revealState = StreamTextRevealState(text: "")
     private var textAnimator: StreamTextAnimator?
@@ -14,6 +17,8 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     private lazy var scrollMotion = FeedScrollMotion(scroll)
     private let latest = NSButton(title: "Latest ↓", target: nil, action: nil)
     private let empty = NSTextField(labelWithString: "Send a message to start the conversation.")
+    /// Earlier messages dissolve beneath the heading instead of being cut by it.
+    private let topFade = ConversationEdgeFade(edge: .top)
     let working = ConversationWorkingIndicator()
     private var scrollBottom: NSLayoutConstraint!
     private let contentInset = NSSize(width: PaneSpacing.textInset, height: 16)
@@ -23,23 +28,23 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     /// part at once; earlier messages are typeset as the reader scrolls up to
     /// them, so opening it does not wait on years of conversation.
     private(set) var firstRendered = 0
-    private static let tailCharacters = 120_000
-    private static let tailMessages = 40
+    private static let fullTranscriptBytes = 120_000
+    private static let fullTranscriptMessages = 160
+    private static let pageBytes = 12_000
+    private static let pageMessages = 40
     private(set) var followsLatest = true
     private var positionObserver: NSObjectProtocol?
+    private var positionUpdatePending = false
     private var updating = false
     private var lastViewportSize = NSSize.zero
     private var resizeAnchor: FeedTextScrollAnchor?
     private var resizeAnchorExpiry: DispatchWorkItem?
     var records: [StreamRecord] { feed.records }
-    /// Typeset every message again, for a change no record carries (text scale,
-    /// the actions offered on a waiting message). An emptied buffer makes the
-    /// incremental update replace the transcript from its first record.
+    /// A scale or presentation change affects the formatted messages only.
+    /// Keep the same window of records so selection offsets stay meaningful.
     func rerender() {
-        let records = feed.records
-        guard !records.isEmpty else { return }
-        feed = FeedBuffer()
-        replace(records, preservingPosition: true)
+        guard !feed.records.isEmpty else { return }
+        show(feed, preservingPosition: true, reformatting: true)
     }
     /// Set by a cramped pane; 1 restores the regular reading size.
     var textScale: CGFloat = 1 {
@@ -59,6 +64,8 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         super.init(frame: frameRect)
         // Selecting everything means every message, typeset or not.
         text.onSelectAll = { [weak self] in self?.renderEarlier(self?.firstRendered ?? 0) }
+        text.onOpenImage = { [weak self] in self?.openImage($0) }
+        images.onLoad = { [weak self] source, image in self?.imageDidLoad(source, image: image) }
         transcript.delegate = self
         radius = 0; fill = FeedPalette.canvas; drawsBorder = false
         let title = NSTextField(labelWithString: "Conversation")
@@ -74,6 +81,9 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         // The empty hint must wrap rather than widen a restored split pane.
         empty.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         transcript.isEditable = false; transcript.isSelectable = true
+        // Keep the foreground specified by each bubble. AppKit's default
+        // link color would override the white Retry and Cancel labels.
+        transcript.linkTextAttributes = [.underlineStyle: NSUnderlineStyle.single.rawValue, .cursor: NSCursor.pointingHand]
         transcript.drawsBackground = false
         transcript.isVerticallyResizable = true; transcript.isHorizontallyResizable = false
         transcript.minSize = .zero; transcript.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -91,32 +101,28 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
             self?.resizeAnchor = nil; self?.resizeAnchorExpiry?.cancel(); self?.resizeAnchorExpiry = nil
         }
         scroll.onWillResize = { [weak self] in
-            guard let self, !self.updating else { return }
+            guard let self, !self.updating, !self.followsLatest || self.transcript.selectedRange().length > 0 else { return }
             if self.resizeAnchor?.isAttached(to: self.transcript) == true { return }
             self.resizeAnchor = FeedTextScrollAnchor(document: self.transcript, viewport: self.scroll.documentVisibleRect)
         }
         scroll.contentView.postsBoundsChangedNotifications = true
         positionObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                if let self, !self.updating, self.resizeAnchorExpiry == nil, !self.followsLatest {
-                    self.resizeAnchor = FeedTextScrollAnchor(document: self.transcript, viewport: self.scroll.documentVisibleRect)
-                }
-                guard let self, !self.updating, !self.scrollMotion.isAnimating else { return }
-                self.renderEarlierIfNearTop()
-                if self.transcript.bounds.height > self.scroll.contentSize.height + 2,
-                   self.scroll.documentVisibleRect.maxY < self.transcript.bounds.maxY - 8 {
-                    self.pauseFollowing()
-                }
-            }
+            MainActor.assumeIsolated { self?.schedulePositionUpdate() }
         }
         working.isHidden = true
-        for child in [title, latest, scroll, empty, working] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
+        for child in [title, latest, scroll, topFade, empty, working] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
+        // The find bar floats over the same edge; leave it clear.
+        scroll.onFindBarVisibility = { [weak self] visible in self?.topFade.isHidden = visible }
         scrollBottom = scroll.bottomAnchor.constraint(equalTo: bottomAnchor)
+        // A short pane collapses this entire section, including its heading.
+        scrollBottom.priority = .init(999)
         NSLayoutConstraint.activate([
             title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: contentInset.width), title.topAnchor.constraint(equalTo: topAnchor, constant: contentInset.height),
             latest.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -contentInset.width), latest.centerYAnchor.constraint(equalTo: title.centerYAnchor),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor), scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
             scroll.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 8), scrollBottom,
+            topFade.leadingAnchor.constraint(equalTo: scroll.leadingAnchor), topFade.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+            topFade.topAnchor.constraint(equalTo: scroll.topAnchor), topFade.heightAnchor.constraint(equalToConstant: 12),
             working.leadingAnchor.constraint(equalTo: leadingAnchor, constant: contentInset.width), working.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -contentInset.width),
             working.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -ConversationWorkingIndicator.bottomMargin), working.heightAnchor.constraint(equalToConstant: ConversationWorkingIndicator.height),
             empty.leadingAnchor.constraint(equalTo: leadingAnchor, constant: contentInset.width), empty.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -contentInset.width), empty.topAnchor.constraint(equalTo: scroll.topAnchor, constant: contentInset.height)
@@ -151,20 +157,42 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     /// until the account can be used again. `previous` is the message shown
     /// just before: a provider can give that error as a reply as well.
     static func includes(_ record: StreamRecord, after previous: StreamRecord? = nil) -> Bool {
-        if [StreamKind.user.rawValue, StreamKind.prose.rawValue].contains(record.kind) { return true }
+        if [StreamKind.user.rawValue, StreamKind.prose.rawValue, StreamKind.image.rawValue].contains(record.kind) { return true }
         return UsageLimitNotice.isShown(record) && previous?.text != record.text
     }
 
     func replace(_ records: [StreamRecord], preservingPosition: Bool = false) {
+        if records.isEmpty { images.reset() }
+        var updated = FeedBuffer()
+        for original in records {
+            var record = original
+            if !Self.includes(original, after: updated.records.last) {
+                // Older imported histories saved imageGeneration as a tool.
+                // Show only its output, keeping the original activity intact.
+                guard original.kind == StreamKind.tool.rawValue, original.text.contains("\"imageGeneration\""),
+                      let item = NativeJSON.parse(original.text), item["type"]?.string == "imageGeneration",
+                      let image = NativeImageReference.detect(item) else { continue }
+                record.kind = StreamKind.image.rawValue
+                record.text = image.source
+            }
+            // Restored user content blocks share a provider ID. Only assistant
+            // deltas should be joined, never a prompt and its image payloads.
+            updated.append(record, merging: record.kind == StreamKind.prose.rawValue)
+        }
+        show(updated, preservingPosition: preservingPosition, reformatting: false)
+    }
+
+    private func show(_ updated: FeedBuffer, preservingPosition: Bool, reformatting: Bool) {
         guard let storage = transcript.textStorage else { return }
-        resizeAnchor = nil; resizeAnchorExpiry?.cancel(); resizeAnchorExpiry = nil
+        resizeAnchorExpiry?.cancel(); resizeAnchorExpiry = nil
         let oldPosition = scroll.contentView.bounds.origin
         let wasFollowing = followsLatest
         let selection = transcript.selectedRange()
-        var updated = FeedBuffer()
-        for record in records where Self.includes(record, after: updated.records.last) { updated.append(record, merging: true) }
-        let unchanged = zip(feed.records, updated.records).prefix { $0 == $1 }.count
-        let contentChanged = unchanged != feed.records.count || unchanged != updated.records.count
+        if reformatting, !wasFollowing || selection.length > 0 {
+            resizeAnchor = resizeAnchor ?? FeedTextScrollAnchor(document: transcript, viewport: scroll.documentVisibleRect)
+        } else { resizeAnchor = nil }
+        let unchanged = reformatting ? firstRendered : zip(feed.records, updated.records).prefix { $0 == $1 }.count
+        let contentChanged = reformatting || unchanged != feed.records.count || unchanged != updated.records.count
         feed = updated
         if !preservingPosition { scrollMotion.cancel() }
         updating = true
@@ -172,7 +200,7 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
             textAnimator?.stop(); textAnimator = nil
             let start: Int
             var from = unchanged
-            if starts.isEmpty || (firstRendered > 0 && unchanged <= firstRendered) {
+            if starts.isEmpty || (!reformatting && firstRendered > 0 && unchanged <= firstRendered) {
                 // Nothing is typeset yet, or the change reaches above what is:
                 // begin again from the recent part of the conversation.
                 let tail = Self.tailStart(feed.records)
@@ -198,8 +226,11 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         followsLatest = preservingPosition ? wasFollowing : true
         latest.isHidden = followsLatest
         if preservingPosition, NSMaxRange(selection) <= transcript.string.utf16.count { transcript.setSelectedRange(selection) }
-        finishUpdate(animated: preservingPosition)
-        if preservingPosition && !wasFollowing {
+        finishUpdate(animated: preservingPosition && !reformatting)
+        if let y = resizeAnchor?.position(in: transcript) {
+            scroll.contentView.scroll(to: NSPoint(x: oldPosition.x, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        } else if preservingPosition && !wasFollowing {
             scroll.contentView.scroll(to: oldPosition); scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
@@ -238,6 +269,7 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
     /// Re-typesets every message in the current style, keeping the reading position.
     func applyInterfaceStyle() {
         working.updateColors()
+        topFade.needsDisplay = true
         let all = feed.records
         // Keep the first message's offset so replace() rewrites, not appends.
         feed = FeedBuffer(); starts = Array(starts.prefix(1))
@@ -260,11 +292,29 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         let isNotice = UsageLimitNotice.isShown(record)
         if record.kind == StreamKind.error.rawValue { result.append(UsageLimitNotice.heading()) }
         let body = result.length
-        var renderer = NativeFeedRenderer(size: max(9, (Typography.conversation.pointSize * textScale).rounded()), analyses: [:])
+        var renderer = NativeFeedRenderer(size: max(9, (Typography.conversation.pointSize * textScale).rounded()), analyses: [:], project: images.project)
+        var afterImage = false
         for block in renderer.render(record) {
+            if afterImage {
+                result.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 1)]))
+                afterImage = false
+            }
             switch block {
             case .text(let text), .prose(let text, _), .code(let text, _, _): result.append(text)
-            case .image: result.append(NSAttributedString(string: "[Image — inspect in the stream above]"))
+            case .image(let reference):
+                if result.length > body, !result.string.hasSuffix("\n") {
+                    result.append(NSAttributedString(string: "\n"))
+                }
+                let cell = images.cell(for: reference, isUser: isUser)
+                let style = NSMutableParagraphStyle()
+                style.paragraphSpacingBefore = result.length > body ? 8 : 0
+                style.paragraphSpacing = 4
+                let preview = NSMutableAttributedString(attachment: cell.makeAttachment())
+                preview.addAttributes([.font: NSFont.systemFont(ofSize: 1), .paragraphStyle: style,
+                                       .toolTip: cell.descriptionForUser],
+                                      range: NSRange(location: 0, length: preview.length))
+                result.append(preview)
+                afterImage = true
             case .html(let source): result.append(NSAttributedString(string: source, attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)]))
             case .header: break
             }
@@ -292,6 +342,64 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         padded.append(result)
         return padded
     }
+
+    /// Resolve the current attachment positions, not offsets captured before
+    /// a streamed rewrite, a queue update or an earlier page was inserted.
+    private func imageDidLoad(_ source: String, image: NSImage?) {
+        guard let storage = transcript.textStorage else { return }
+        let all = NSRange(location: 0, length: storage.length)
+        var matches: [(NSRange, ConversationImageCell)] = []
+        storage.enumerateAttribute(.attachment, in: all) { value, range, _ in
+            guard let cell = (value as? NSTextAttachment)?.attachmentCell as? ConversationImageCell,
+                  cell.isLoading, cell.reference.source == source else { return }
+            matches.append((range, cell))
+        }
+        guard !matches.isEmpty else { return }
+        let follow = followsLatest && transcript.selectedRange().length == 0
+        let anchor = follow ? nil : FeedTextScrollAnchor(document: transcript, viewport: scroll.documentVisibleRect)
+        updating = true
+        defer { updating = false }
+        storage.beginEditing()
+        var messages = Set<NSRange>()
+        for (range, cell) in matches {
+            var message = NSRange()
+            _ = storage.attribute(.conversationBubble, at: range.location, longestEffectiveRange: &message, in: all)
+            messages.insert(message)
+            let loaded = ConversationImageCell(reference: cell.reference, isUser: cell.isUser, preview: image, isLoading: false)
+            storage.addAttributes([.attachment: loaded.makeAttachment(), .toolTip: loaded.descriptionForUser], range: range)
+        }
+        for range in messages {
+            guard let bubble = storage.attribute(.conversationBubble, at: range.location, effectiveRange: nil) as? ConversationBubble else { continue }
+            let width = ceil(Self.naturalWidth(of: storage.attributedSubstring(from: range)))
+            storage.addAttribute(.conversationBubble, value: ConversationBubble(isUser: bubble.isUser, naturalWidth: width), range: range)
+        }
+        storage.endEditing()
+        guard scroll.contentSize.width >= 1 else { return }
+        sizeTranscript()
+        if follow { scrollToLatest(animated: false) }
+        else if let y = anchor?.position(in: transcript) {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    private func openImage(_ cell: ConversationImageCell) {
+        if let image = cell.image, let onOpenImage { onOpenImage(cell.reference, image) }
+        else { openOriginal(cell.reference) }
+    }
+
+    private func openOriginal(_ reference: NativeImageReference) {
+        Task { [weak self, images, project = images.project] in
+            let preview = await images.preview(for: reference.source)
+            guard let self, images.project == project else { return }
+            if let preview, let onOpenImage = self.onOpenImage { onOpenImage(reference, preview) }
+            else if let url = reference.originalURL(in: project) { self.linkOpener.open(url, from: self.transcript) }
+        }
+    }
+
+    func textView(_ textView: NSTextView, clickedOn cell: NSTextAttachmentCellProtocol, in cellFrame: NSRect, at charIndex: Int) {
+        if let cell = cell as? ConversationImageCell { openImage(cell) }
+    }
     /// One typesetter measures every message. `boundingRect` builds and
     /// discards its own for each call, which dominated opening a long chat.
     private static let widthStorage = NSTextStorage()
@@ -314,13 +422,27 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         return width
     }
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-        guard let url = link as? URL, url.scheme == "thoughtstream-queue" else { return false }
-        let message = UUID(uuidString: url.lastPathComponent)
-        switch url.host {
-        case "cancel": if let message { onCancelQueuedChat?(message) }
-        case "local": if let message { onAnswerQueuedChatLocally?(message) }
-        default: onRetryQueuedChat?()
+        if let url = link as? URL, url.scheme == "thoughtstream-queue" {
+            let message = UUID(uuidString: url.lastPathComponent)
+            switch url.host {
+            case "cancel": if let message { onCancelQueuedChat?(message) }
+            case "local": if let message { onAnswerQueuedChatLocally?(message) }
+            case "retry": onRetryQueuedChat?()
+            default: break
+            }
+            return true
         }
+        guard let url = FeedLink.clickedURL(link, project: images.project) else { return true }
+        guard var image = NativeImageReference.linkedFile(url, title: "Image") else {
+            linkOpener.open(url, from: textView)
+            return true
+        }
+        if let storage = textView.textStorage, charIndex >= 0, charIndex < storage.length {
+            var range = NSRange()
+            _ = storage.attribute(.link, at: charIndex, effectiveRange: &range)
+            image.title = (storage.string as NSString).substring(with: range)
+        }
+        openOriginal(image)
         return true
     }
     private func finishUpdate(animated: Bool = false) {
@@ -334,24 +456,87 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
         updating = false
     }
 
-    /// Where typesetting starts for a conversation shown from its latest
-    /// message: far enough back to fill many screens, and all of it when the
-    /// chat is not long.
+    /// Ordinary conversations open whole. For long histories, format a
+    /// page at a time. A run of short replies and a few very long ones
+    /// should both open promptly. Never split a message across pages.
     static func tailStart(_ records: [StreamRecord]) -> Int {
-        var characters = 0
-        for index in records.indices.reversed() {
-            characters += records[index].text.utf8.count
-            if characters >= tailCharacters, records.count - index >= tailMessages { return index }
+        if records.count <= fullTranscriptMessages {
+            var bytes = 0
+            for record in records {
+                bytes += record.text.utf8.count
+                if bytes >= fullTranscriptBytes { break }
+            }
+            if bytes < fullTranscriptBytes { return 0 }
         }
-        return 0
+        return pageStart(records, before: records.count)
+    }
+
+    private static func pageStart(_ records: [StreamRecord], before end: Int) -> Int {
+        let limit = max(0, end - pageMessages)
+        var bytes = 0
+        for index in (limit..<end).reversed() {
+            bytes += records[index].text.utf8.count
+            if bytes >= pageBytes, end - index >= 2 { return index }
+        }
+        return limit
+    }
+
+    /// Resizing a text view rewraps its entire storage. While following the
+    /// latest reply, keep several screens of already-formatted messages and
+    /// let the normal scroll, Find and Select All paths bring older ones back.
+    /// A reader or a selection always keeps the original character coordinates.
+    func prepareForWidthChange() {
+        guard !updating, followsLatest, !scrollMotion.isAnimating, starts.count > 1,
+              transcript.selectedRange().length == 0, !scroll.isFindBarVisible,
+              lastViewportSize.width > 0, let storage = transcript.textStorage else { return }
+        let screen = max(600, lastViewportSize.height)
+        let height = transcript.bounds.height
+        guard height > 6 * screen, scroll.documentVisibleRect.maxY >= height - 8,
+              let layout = transcript.layoutManager, let container = transcript.textContainer else { return }
+        let point = NSPoint(x: 0, y: height - 4 * screen - transcript.textContainerOrigin.y)
+        let glyph = layout.glyphIndex(for: point, in: container)
+        guard glyph < layout.numberOfGlyphs else { return }
+        let character = layout.characterIndexForGlyph(at: glyph)
+        guard let discard = starts.lastIndex(where: { $0 <= character }), discard > 0 else { return }
+        let prefix = starts[discard]
+        updating = true
+        textAnimator?.stop(); textAnimator = nil
+        resizeAnchor = nil
+        starts = starts.dropFirst(discard).map { $0 - prefix }
+        firstRendered += discard
+        storage.deleteCharacters(in: NSRange(location: 0, length: prefix))
+        revealState = StreamTextRevealState(text: transcript.string)
+        updating = false
+    }
+
+    /// A single resize can post several bounds changes with intermediate
+    /// sizes. Read the final viewport once after layout settles.
+    private func schedulePositionUpdate() {
+        guard !positionUpdatePending else { return }
+        positionUpdatePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.positionUpdatePending = false
+            guard !self.updating, !self.scrollMotion.isAnimating else { return }
+            if self.resizeAnchorExpiry == nil, !self.followsLatest {
+                self.resizeAnchor = FeedTextScrollAnchor(document: self.transcript, viewport: self.scroll.documentVisibleRect)
+            }
+            if self.resizeAnchorExpiry == nil || self.transcript.selectedRange().length == 0 {
+                self.renderEarlierIfNearTop()
+            }
+            if self.transcript.bounds.height > self.scroll.contentSize.height + 2,
+               self.scroll.documentVisibleRect.maxY < self.transcript.bounds.maxY - 8 {
+                self.pauseFollowing()
+            }
+        }
     }
 
     /// Typeset the messages just before the first one shown, leaving what is
     /// on screen exactly where it is.
     private func renderEarlier(_ count: Int? = nil) {
-        let count = count ?? Self.tailMessages
-        guard firstRendered > 0, count > 0, let storage = transcript.textStorage else { return }
-        let from = max(0, firstRendered - count)
+        guard firstRendered > 0, let storage = transcript.textStorage else { return }
+        let from = count.map { max(0, firstRendered - $0) } ?? Self.pageStart(feed.records, before: firstRendered)
+        guard from < firstRendered else { return }
         let earlier = NSMutableAttributedString(string: "")
         var offsets: [Int] = []
         for record in feed.records[from..<firstRendered] {
@@ -440,7 +625,9 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: min(limit, max(0, y))))
             scroll.reflectScrolledClipView(scroll.contentView)
         }
-        renderEarlierIfNearTop()
+        // Prepending text while rewrapping changes a selection's character
+        // offsets. Wait for an actual upward scroll to extend the transcript.
+        if transcript.selectedRange().length == 0 { renderEarlierIfNearTop() }
         resizeAnchorExpiry?.cancel()
         let expiry = DispatchWorkItem { [weak self] in self?.resizeAnchorExpiry = nil }
         resizeAnchorExpiry = expiry
@@ -454,6 +641,18 @@ final class ConversationView: NativeFeedCard, NSTextViewDelegate {
 @MainActor
 final class ConversationTranscriptView: NSTextView {
     var onSelectAll: (() -> Void)?
+    var onOpenImage: ((ConversationImageCell) -> Void)?
+    override func keyDown(with event: NSEvent) {
+        let range = selectedRange()
+        if [36, 49, 76].contains(event.keyCode), event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+           let storage = textStorage, range.length <= 1, range.location < storage.length,
+           let attachment = storage.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment,
+           let cell = attachment.attachmentCell as? ConversationImageCell {
+            onOpenImage?(cell)
+            return
+        }
+        super.keyDown(with: event)
+    }
     override func selectAll(_ sender: Any?) {
         onSelectAll?()
         super.selectAll(sender)

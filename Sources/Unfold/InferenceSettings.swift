@@ -7,7 +7,6 @@ struct InferenceSettings: Codable, Equatable {
 
     // Verified against Codex 0.177.1 model/list and official model docs on 2026-12-11.
     static let preferred = InferenceSettings(model: "gpt-6.3-astra", effort: "high", tier: "default")
-    static let tiers = ["default", "fast", "ultrafast"]
     /// Verified against docs.x.ai/developers/models and `grok models` on 2026-11-26.
     /// Grok 4.7 is the flagship. Extra High is the strongest effort that model advertises.
     static let grokPreferredModel = "grok-4.7"
@@ -15,6 +14,11 @@ struct InferenceSettings: Codable, Equatable {
         ("grok-4.7", "Grok 4.7"), ("grok-4.7-build-fast", "Grok 4.7 Fast"),
         ("grok-4.6", "Grok 4.6"), ("grok-4.5", "Grok 4.5"), ("grok-4.3", "Grok 4.3")]
     static let grokEfforts = ["xhigh", "high", "medium", "low"]
+    // AWS Ergo launch documentation, 2026-12-01. Calls require an inference profile.
+    static let ergoPreferredModel = "global.amazon.ergo-1.0"
+    static let ergoModels: [(id: String, name: String)] = [
+        ("global.amazon.ergo-1.0", "Ergo 1.0"), ("us.amazon.ergo-1.0", "Ergo 1.0 · US")]
+    static let ergoEfforts = ["max", "xhigh", "high", "medium", "low"]
     static let geminiPreferredModel = "gemini-4-carbon"
     static let geminiModels: [(id: String, name: String)] = [
         ("gemini-4-carbon", "Gemini 4 Carbon"), ("gemini-4-neon", "Gemini 4 Neon"),
@@ -29,11 +33,11 @@ struct InferenceSettings: Codable, Equatable {
         ("sonnet", "Sonnet 5.5"), ("claude-sonnet-5", "Sonnet 5"), ("claude-sonnet-4-6", "Sonnet 4.6"),
         ("haiku", "Haiku 5.5"), ("claude-haiku-4-5-20251001", "Haiku 4.5")]
     static let claudeEfforts = ["low", "medium", "high", "xhigh", "max"]
-    static func tiers(for provider: AgentProvider) -> [String] {
+    static func tiers(for provider: AgentProvider, model: String = "", in catalog: [[String: Any]] = []) -> [String] {
         switch provider {
         case .claude: return ["default", "fast"]
-        case .local, .gemini, .grok: return ["default"]
-        case .codex: return tiers
+        case .local, .gemini, .grok, .ergo, .openrouter: return ["default"]
+        case .codex: return codexTiers(for: model, in: catalog)
         }
     }
     /// Standard is safe before discovery. Accelerated tiers require this runtime's
@@ -45,13 +49,15 @@ struct InferenceSettings: Codable, Equatable {
         let advertised = (record["additionalSpeedTiers"] as? [String] ?? [])
             + (record["serviceTiers"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
         let supported = Set(advertised.map { $0 == "priority" ? "fast" : $0 })
-        return tiers.filter { $0 == "default" || supported.contains($0) }
+        return ["default", "fast", "ultrafast"].filter { $0 == "default" || supported.contains($0) }
+    }
+    static func resolvedCodexTier(_ tier: String, supported: [String]) -> String {
+        let requested = tier == "priority" ? "fast" : tier
+        return supported.contains(requested) ? requested : supported.contains("fast") ? "fast" : "default"
     }
     func resolvingCodexTier(in catalog: [[String: Any]]) -> InferenceSettings {
         var resolved = self
-        let requested = tier == "priority" ? "fast" : tier
-        let supported = Self.codexTiers(for: model, in: catalog)
-        resolved.tier = supported.contains(requested) ? requested : supported.contains("fast") ? "fast" : "default"
+        resolved.tier = Self.resolvedCodexTier(tier, supported: Self.codexTiers(for: model, in: catalog))
         return resolved
     }
     /// An explicit model change can require a different effort. With no
@@ -80,6 +86,11 @@ struct InferenceSettings: Codable, Equatable {
         return defaults.string(forKey: key)
     }
     static func load(from defaults: UserDefaults = .standard, provider: AgentProvider = .codex) -> InferenceSettings {
+        if provider == .openrouter {
+            // Choose from the live catalog, rather than pinning a model that
+            // may be unavailable or unsuitable for this OpenRouter account.
+            return InferenceSettings(model: defaults.string(forKey: "thoughtstream.openrouter.model") ?? "", effort: "default", tier: "default")
+        }
         if provider == .gemini {
             return InferenceSettings(model: defaults.string(forKey: "thoughtstream.gemini.model") ?? geminiPreferredModel,
                                      effort: "default", tier: "default")
@@ -87,6 +98,11 @@ struct InferenceSettings: Codable, Equatable {
         if provider == .grok {
             return InferenceSettings(model: defaults.string(forKey: "thoughtstream.grok.model") ?? grokPreferredModel,
                                      effort: defaults.string(forKey: "thoughtstream.grok.effort") ?? "xhigh",
+                                     tier: "default")
+        }
+        if provider == .ergo {
+            return InferenceSettings(model: defaults.string(forKey: "thoughtstream.ergo.model") ?? ergoPreferredModel,
+                                     effort: defaults.string(forKey: "thoughtstream.ergo.effort") ?? ergoEfforts[0],
                                      tier: "default")
         }
         if provider == .local {
@@ -136,6 +152,10 @@ struct InferenceSettings: Codable, Equatable {
         return saved
     }
     func save(to defaults: UserDefaults = .standard, provider: AgentProvider = .codex) {
+        if provider == .openrouter {
+            if !model.isEmpty { defaults.set(model, forKey: "thoughtstream.openrouter.model") }
+            return
+        }
         if provider == .gemini {
             defaults.set(model, forKey: "thoughtstream.gemini.model")
             return
@@ -143,6 +163,11 @@ struct InferenceSettings: Codable, Equatable {
         if provider == .grok {
             defaults.set(model, forKey: "thoughtstream.grok.model")
             defaults.set(effort, forKey: "thoughtstream.grok.effort")
+            return
+        }
+        if provider == .ergo {
+            defaults.set(model, forKey: "thoughtstream.ergo.model")
+            defaults.set(effort, forKey: "thoughtstream.ergo.effort")
             return
         }
         if provider == .local {
@@ -163,6 +188,7 @@ struct InferenceSettings: Codable, Equatable {
     var displayName: String {
         if let name = Self.geminiModels.first(where: { $0.id == model })?.name { return name }
         if let name = Self.grokModels.first(where: { $0.id == model })?.name { return name }
+        if let name = Self.ergoModels.first(where: { $0.id == model })?.name { return name }
         if model == "gpt-6.3-astra" { return "GPT-6.3 Astra" }
         if model == "gpt-6-astra" { return "GPT-6 Astra" }
         if model == "gpt-6.1-sol" { return "GPT-6.1 Sol" }

@@ -37,9 +37,12 @@ final class ConversationResizeHandle: NSView {
     var onDrag: ((CGFloat) -> Void)?
     var onEnd: (() -> Void)?
     var onReset: (() -> Void)?
-    private var startY: CGFloat?
-    private var hovering = false { didSet { needsDisplay = true } }
+    private var startY: CGFloat? { didSet { updateEmphasis() } }
+    private var hovering = false { didSet { updateEmphasis() } }
     private var hoverArea: NSTrackingArea?
+    /// 0 at rest, 1 under the pointer or while dragging. Animated, so the grip
+    /// warms and settles instead of switching.
+    @objc dynamic var emphasis: CGFloat = 0 { didSet { needsDisplay = true } }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -49,6 +52,21 @@ final class ConversationResizeHandle: NSView {
         toolTip = "Drag up to hide logs, down to reveal them · double-click to reset"
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
+
+    override class func defaultAnimation(forKey key: NSAnimatablePropertyKey) -> Any? {
+        key == "emphasis" ? CABasicAnimation() : super.defaultAnimation(forKey: key)
+    }
+    private func updateEmphasis() {
+        let target: CGFloat = hovering || startY != nil ? 1 : 0
+        guard target != emphasis else { return }
+        guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { emphasis = target; return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = target == 1 ? 0.12 : 0.24
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            animator().emphasis = target
+        }
+    }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 
     override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeUpDown) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -80,21 +98,25 @@ final class ConversationResizeHandle: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let active = hovering || startY != nil
+        let active = emphasis > 0.5
         if InterfaceStyle.isBreathe {
-            // A substantial grip with a little lift, firmer under the pointer.
+            let accent = FeedPalette.blue
+            // The hairline warms outward from the grip, fading before the pane's edges.
+            if emphasis > 0 {
+                NSGradient(colors: [accent.withAlphaComponent(0), accent.withAlphaComponent(0.6 * emphasis), accent.withAlphaComponent(0)],
+                           atLocations: [0.04, 0.5, 0.96], colorSpace: .sRGB)?
+                    .draw(in: NSRect(x: 0, y: bounds.midY - 0.5, width: bounds.width, height: 1), angle: 0)
+            }
+            // A slim grabber resting in a break in the line. It widens and takes
+            // the accent under the pointer.
+            let size = NSSize(width: 36 + 8 * emphasis, height: 5)
+            let grip = NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
             FeedPalette.canvas.setFill()
-            NSRect(x: bounds.midX - 26, y: bounds.midY - 5, width: 52, height: 10).fill()
-            NSGraphicsContext.saveGraphicsState()
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(active ? 0.18 : 0.12)
-            shadow.shadowBlurRadius = 3
-            shadow.shadowOffset = NSSize(width: 0, height: -1)
-            shadow.set()
-            FeedPalette.muted.withAlphaComponent(active ? 0.85 : 0.35).setFill()
-            NSBezierPath(roundedRect: NSRect(x: bounds.midX - 19, y: bounds.midY - 3.5, width: 38, height: 7),
-                         xRadius: 3.5, yRadius: 3.5).fill()
-            NSGraphicsContext.restoreGraphicsState()
+            grip.insetBy(dx: -8, dy: -2).fill()
+            let rest = FeedPalette.muted.withAlphaComponent(0.3)
+            let warm = accent.usingColorSpace(.sRGB).flatMap { rest.usingColorSpace(.sRGB)?.blended(withFraction: emphasis, of: $0) }
+            (warm ?? (active ? accent : rest)).setFill()
+            NSBezierPath(roundedRect: grip, xRadius: size.height / 2, yRadius: size.height / 2).fill()
             return
         }
         let pill = NSBezierPath(roundedRect: NSRect(x: bounds.midX - 27, y: bounds.midY - 7, width: 54, height: 14),
@@ -114,5 +136,33 @@ final class ConversationResizeHandle: NSView {
             NSBezierPath(roundedRect: NSRect(x: bounds.midX - 12, y: bounds.midY + offset - 0.75, width: 24, height: 1.5),
                          xRadius: 0.75, yRadius: 0.75).fill()
         }
+    }
+}
+
+/// Softens an edge that scrolling content passes beneath: rows dissolve into
+/// the pane instead of being cut by the divider or a heading. Never takes clicks.
+@MainActor
+final class ConversationEdgeFade: NSView {
+    /// The side where the content has fully dissolved.
+    enum Edge { case top, bottom }
+    static let height: CGFloat = 16
+    private let edge: Edge
+
+    init(edge: Edge) {
+        self.edge = edge
+        super.init(frame: .zero)
+        setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { fatalError("Not implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // Matrix keeps its rain visible through the feed.
+        guard !InterfaceStyle.isMatrix else { return }
+        let canvas = FeedPalette.canvas
+        NSGradient(colors: [canvas, canvas.withAlphaComponent(0.5), canvas.withAlphaComponent(0)],
+                   atLocations: [0, 0.4, 1], colorSpace: .sRGB)?.draw(in: bounds, angle: edge == .bottom ? 90 : 270)
     }
 }

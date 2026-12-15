@@ -35,7 +35,6 @@ final class ChatTitleButton: NSButton {
     private static let textLeading: CGFloat = 28
     private static let verticalInset: CGFloat = 6
     var dragPayload: ChatTabDrag?
-    var onDragEnded: (() -> Void)?
     var isRunning = false
     var modelBrand: ModelBrand = .openAI { didSet { needsDisplay = true } }
 
@@ -51,10 +50,12 @@ final class ChatTitleButton: NSButton {
         defer {
             TabSplitHostView.clearPreviews(in: root)
             alphaValue = 1
-            onDragEnded?()
             if let ghost {
-                let landing = didDrop ? Self.landingFrame(for: payload.sessionID, in: root) : nil
-                ghost.land(at: landing ?? startFrame)
+                // The moved chat keeps this exact title button.
+                if didDrop, isDescendant(of: root) {
+                    root.layoutSubtreeIfNeeded()
+                    ghost.land(at: root.convert(bounds, from: self))
+                } else { ghost.land(at: startFrame) }
             }
         }
         // Local tracking keeps the preview and drop in the same window and lets
@@ -76,24 +77,11 @@ final class ChatTitleButton: NSButton {
             destination = TabSplitHostView.previewDestination(for: payload, at: next.locationInWindow, in: root)
             let point = root.convert(next.locationInWindow, from: nil)
             ghost?.follow(point)
-            // Re-add above the preview when moving between panes.
-            if let ghost { root.addSubview(ghost, positioned: .above, relativeTo: nil) }
             if next.type == .leftMouseUp {
                 if let (host, side) = destination { didDrop = host.onDrop?(payload, side) == true }
                 return
             }
         }
-    }
-
-    private static func landingFrame(for sessionID: UUID, in root: NSView) -> NSRect? {
-        func find(_ view: NSView) -> ChatTitleButton? {
-            if let tab = view as? ChatTitleButton, tab.dragPayload?.sessionID == sessionID { return tab }
-            for child in view.subviews { if let tab = find(child) { return tab } }
-            return nil
-        }
-        guard let tab = find(root) else { return nil }
-        root.layoutSubtreeIfNeeded()
-        return root.convert(tab.bounds, from: tab)
     }
 
     var isHovering = false { didSet { needsDisplay = true } }
@@ -155,20 +143,35 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         columnID = id; super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("Not implemented") }
-    let stream = StreamPane()
-    let conversation = ConversationView(frame: .zero)
-    let prompt = ComposerTextView()
-    let sendButton = ComposerSendButton(title: "Send", target: nil, action: nil)
-    private let stopButton = ThemedButton(title: "Stop", target: nil, action: nil)
-    let chatTitle = ChatTitleButton(title: "New chat", target: nil, action: nil)
-    private let splitButton = NSButton()
-    private let stackButton = NSButton()
-    private let closePaneButton = QuietIconButton()
-    private let card = ComposerCard()
-    private let attachmentStrip = NSStackView()
-    private let attachmentScroll = NSScrollView()
-    private let attachmentStatus = NSTextField(labelWithString: "")
-    private let dropHint = ImageDropHint()
+    // Large projects have many more regions than can be on screen. Keep the
+    // session, draft and intended frame available without building a text/layout
+    // hierarchy for each region before the first one can be displayed.
+    private var hostFrame: NSRect?
+    var onStreamStateChanged: ((StreamViewState) -> Void)?
+    private(set) lazy var stream = StreamPane()
+    private(set) lazy var conversation = ConversationView(frame: .zero)
+    private var composer: ComposerTextView?
+    private var deferredDraft = ""
+    var draft: String { composer?.string ?? deferredDraft }
+    var prompt: ComposerTextView {
+        if let composer { return composer }
+        let editor = ComposerTextView()
+        editor.string = deferredDraft
+        deferredDraft = ""
+        composer = editor
+        return editor
+    }
+    private(set) lazy var sendButton = ComposerSendButton(title: "Send", target: nil, action: nil)
+    private lazy var stopButton = ThemedButton(title: "Stop", target: nil, action: nil)
+    private(set) lazy var chatTitle = ChatTitleButton(title: "New chat", target: nil, action: nil)
+    private lazy var splitButton = NSButton()
+    private lazy var stackButton = NSButton()
+    private lazy var closePaneButton = QuietIconButton()
+    private lazy var card = ComposerCard()
+    private lazy var attachmentStrip = NSStackView()
+    private lazy var attachmentScroll = NSScrollView()
+    private lazy var attachmentStatus = NSTextField(labelWithString: "")
+    private lazy var dropHint = ImageDropHint()
     private var cardHeight: NSLayoutConstraint!
     private var conversationHeight: NSLayoutConstraint!
     private var conversationMinimum: NSLayoutConstraint!
@@ -176,10 +179,11 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     private var streamCollapsed: NSLayoutConstraint!
     private var streamMinimum: NSLayoutConstraint!
     private var conversationGap: NSLayoutConstraint!
-    private let conversationDivider = WorkspaceSurface(fill: FeedPalette.line)
-    private let moreButton = QuietIconButton()
-    private let headerActions = NSStackView()
-    private let topDivider = WorkspaceSurface(fill: FeedPalette.line)
+    private lazy var conversationDivider = WorkspaceSurface(fill: FeedPalette.line)
+    private lazy var conversationFade = ConversationEdgeFade(edge: .bottom)
+    private lazy var moreButton = QuietIconButton()
+    private lazy var headerActions = NSStackView()
+    private lazy var topDivider = WorkspaceSurface(fill: FeedPalette.line)
     private var titleHeaderTop: NSLayoutConstraint!
     private var titleHeaderHeight: NSLayoutConstraint!
     private var streamTop: NSLayoutConstraint!
@@ -195,7 +199,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     /// Follows the pane's own size, so a cramped display compacts chrome and
     /// text while a roomy one returns to the reader's chosen sizes.
     private(set) var density = PaneDensity.regular
-    private let conversationHandle = ConversationResizeHandle()
+    private lazy var conversationHandle = ConversationResizeHandle()
     private var conversationDragStart: CGFloat = 0
     private(set) var conversationFraction = ConversationSplit.stored()
     private var attachmentHeight: NSLayoutConstraint!
@@ -221,7 +225,6 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     var canMoveLeft = false
     var canMoveRight = false
     var onClosePane: (() -> Void)?
-    var onChatDragEnded: (() -> Void)?
     var onDraftChange: (() -> Void)?
     var onFocus: (() -> Void)?
     var onPrepareAttachment: (() -> Void)?
@@ -243,13 +246,35 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         refresh()
     }
 
+    func fitInHost(_ frame: NSRect, mounted: Bool) {
+        hostFrame = frame
+        if !mounted && keepsParkedTranscript { return }
+        guard mounted || isViewLoaded || !transcriptDeferred else { return }
+        if isViewLoaded, frame.width != view.frame.width {
+            conversation.prepareForWidthChange()
+        }
+        setDensity(PaneDensity.resolve(size: frame.size, current: density))
+        if view.frame != frame { view.frame = frame }
+    }
+
     override func loadView() {
-        view = PaneSurface(); addChild(stream)
+        let surface = PaneSurface()
+        surface.column = self
+        view = surface
+        if let hostFrame { view.frame = hostFrame }
+        addChild(stream)
+        stream.onViewStateChanged = { [weak self] state in self?.onStreamStateChanged?(state) }
+        // An empty session can attach without replacing any records. Its first
+        // reply can also arrive whole, without an append before finalization.
+        stream.onProjectChange = { [weak self] in self?.conversation.images.project = $0 }
         stream.onConversationAppend = { [weak self] record, merging in
             guard let self else { return }
             self.conversation.append(record, merging: merging, resumeFollowing: self.session?.isDisplayedInMultiplePanes != true)
         }
         stream.onConversationReplace = { [weak self] in self?.conversation.replace($0) }
+        conversation.onOpenImage = { [weak self] reference, preview in
+            self?.stream.showImage(reference, preview: preview)
+        }
         stream.onConversationQueueUpdate = { [weak self] in self?.conversation.replace($0, preservingPosition: true) }
         conversation.onRetryQueuedChat = { [weak self] in self?.session?.resumeMessageQueue(retryBlocked: true) }
         conversation.onCancelQueuedChat = { [weak self] in self?.cancelQueuedChat($0) }
@@ -258,7 +283,6 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         chatTitle.isBordered = false
         chatTitle.target = self; chatTitle.action = #selector(focusChat)
         chatTitle.state = .on
-        chatTitle.onDragEnded = { [weak self] in self?.onChatDragEnded?() }
         moreButton.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "Chat options")
         moreButton.bezelStyle = .texturedRounded; moreButton.imagePosition = .imageOnly
         moreButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
@@ -357,7 +381,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         dropHint.alphaValue = 0
         conversationDivider.setAccessibilityElement(false)
         topDivider.setAccessibilityElement(false)
-        for child in [topDivider, titleHeader, closePaneButton, stream.view, conversationDivider, conversation, card, conversationHandle] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
+        for child in [topDivider, titleHeader, closePaneButton, stream.view, conversationFade, conversationDivider, conversation, card, conversationHandle] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
         conversationHeight = makeConversationHeight(conversationFraction)
         conversationMinimum = conversation.heightAnchor.constraint(greaterThanOrEqualToConstant: ConversationSplit.minimumHeight)
         conversationMinimum.priority = .init(999)
@@ -406,6 +430,8 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
             closePaneButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -PaneSpacing.textInset),
             closePaneButton.topAnchor.constraint(equalTo: titleHeader.topAnchor, constant: 1),
             streamTop, stream.view.leadingAnchor.constraint(equalTo: view.leadingAnchor), stream.view.trailingAnchor.constraint(equalTo: view.trailingAnchor), streamBottom,
+            conversationFade.leadingAnchor.constraint(equalTo: view.leadingAnchor), conversationFade.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            conversationFade.bottomAnchor.constraint(equalTo: stream.view.bottomAnchor), conversationFade.heightAnchor.constraint(equalToConstant: ConversationEdgeFade.height),
             conversationDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor), conversationDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             conversationDivider.centerYAnchor.constraint(equalTo: conversation.topAnchor, constant: -2), conversationDivider.heightAnchor.constraint(equalToConstant: 1),
             conversation.leadingAnchor.constraint(equalTo: view.leadingAnchor), conversation.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -419,8 +445,17 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
             dropHint.leadingAnchor.constraint(equalTo: card.leadingAnchor), dropHint.trailingAnchor.constraint(equalTo: card.trailingAnchor), dropHint.topAnchor.constraint(equalTo: card.topAnchor), dropHint.bottomAnchor.constraint(equalTo: card.bottomAnchor),
             controls.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12), controls.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12), controls.heightAnchor.constraint(equalToConstant: 28), controls.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12)
         ])
+        splitButton.toolTip = "Open a new chat to the right"
+        stackButton.toolTip = "Open a new chat below"
         applyChrome()
+        if displayMode == .justChat { placeHeaderActions() }
         applyConversationVisibility()
+        applyCanvasColors()
+        updateFocusAppearance(active: isActivePane)
+        if transcriptDeferred {
+            setAttachments(attachments)
+            refresh()
+        }
         InterfaceTypography.apply(to: view)
     }
     private(set) var isActivePane = false
@@ -562,13 +597,21 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         let justChat = displayMode == .justChat
         let logsCollapsed = conversationFraction == ConversationSplit.maximumFraction
         let hidden = density.isShort && !justChat && !logsCollapsed
-        stream.view.isHidden = justChat || logsCollapsed
-        streamBottom.isActive = !justChat
+        let hideLogs = justChat || logsCollapsed
+        if stream.view.isHidden != hideLogs {
+            stream.view.isHidden = hideLogs
+            if !hideLogs { stream.view.needsLayout = true }
+        }
+        // Never have the conversation pinned to the header and to the
+        // bottom of a nonempty stream in the same constraint update.
+        if justChat { streamBottom.isActive = false }
         conversationOnlyTop.isActive = justChat
+        if !justChat { streamBottom.isActive = true }
         streamCollapsed.isActive = !justChat && logsCollapsed
         streamMinimum.isActive = !justChat && !logsCollapsed
         conversation.isHidden = hidden
         conversationDivider.isHidden = hidden || justChat
+        conversationFade.isHidden = hidden || justChat || logsCollapsed
         conversationHandle.isHidden = hidden || justChat
         if hidden {
             conversationHeight.isActive = false; conversationMinimum.isActive = false
@@ -581,11 +624,17 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     }
 
     func setDisplayMode(_ mode: ChatDisplayMode) {
-        loadViewIfNeeded()
         guard mode != displayMode else { return }
         displayMode = mode
-        let justChat = mode == .justChat
-        if justChat {
+        guard isViewLoaded else { return }
+        placeHeaderActions()
+        applyConversationVisibility()
+        updateTitleHeight()
+        view.needsLayout = true
+    }
+
+    private func placeHeaderActions() {
+        if displayMode == .justChat {
             headerActions.removeArrangedSubview(moreButton)
             moreButton.removeFromSuperview()
             view.addSubview(moreButton)
@@ -599,9 +648,6 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
             headerActions.addArrangedSubview(moreButton)
             edgeInsets[1].isActive = true
         }
-        applyConversationVisibility()
-        updateTitleHeight()
-        view.needsLayout = true
     }
 
     private func makeConversationHeight(_ fraction: CGFloat) -> NSLayoutConstraint {
@@ -648,28 +694,32 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     }
 
     func updateSplitAvailability(split: Bool, stack: Bool) {
-        loadViewIfNeeded()
-        splitButton.isEnabled = split
-        stackButton.isEnabled = stack
-        splitButton.toolTip = "Open a new chat to the right"
-        stackButton.toolTip = "Open a new chat below"
+        if splitButton.isEnabled != split { splitButton.isEnabled = split }
+        if stackButton.isEnabled != stack { stackButton.isEnabled = stack }
     }
 
     func updateFocusAppearance(active: Bool) {
-        loadViewIfNeeded()
         isActivePane = active
-        sendButton.alphaValue = active ? 1 : 0.7
-        // Focus belongs to the message box, not a wash over the entire chat.
+        guard isViewLoaded else { return }
+        let alpha: CGFloat = active ? 1 : 0.7
+        if sendButton.alphaValue != alpha { sendButton.alphaValue = alpha }
+        let focused = active && view.window?.isKeyWindow == true && view.window?.firstResponder === prompt
+        if card.focused != focused { card.focused = focused }
+    }
+
+    // The canvases are identical in active and inactive panes. Resolving the
+    // palette on every first-responder change would invalidate every feed.
+    private func applyCanvasColors() {
         let background = FeedPalette.canvas
         (view as? WorkspaceSurface)?.fill = background
         conversation.fill = background
         conversation.needsDisplay = true
         stream.setCanvasColor(background)
-        card.focused = active && view.window?.isKeyWindow == true && view.window?.firstResponder === prompt
     }
 
     func applyInterfaceStyle() {
-        loadViewIfNeeded()
+        guard isViewLoaded else { return }
+        applyCanvasColors()
         (view as? PaneSurface)?.applyInterfaceStyle()
         applyChrome()
         applyComposerMetrics()
@@ -677,15 +727,37 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         updateFocusAppearance(active: isActivePane)
         stream.applyInterfaceStyle()
         conversation.applyInterfaceStyle()
+        conversationFade.needsDisplay = true; conversationHandle.needsDisplay = true
         InterfaceTypography.apply(to: view)
     }
 
+    private struct HeaderState: Equatable {
+        let id: UUID?
+        let title: String
+        let running: Bool
+        let provider: AgentProvider
+        let model: String?
+        let canOpen: Bool
+        let left, right, split, stack: Bool
+        let mode: ChatDisplayMode
+        let follows, selection, larger, smaller: Bool
+    }
+    private var displayedHeader: HeaderState?
+
     func updateHeader() {
-        loadViewIfNeeded()
-        let title = session.map { ChatTabTitle.display($0.sidebarTitle) } ?? "New chat"
+        guard isViewLoaded else { return }
+        let header = HeaderState(id: session?.id, title: session?.sidebarTitle ?? "New chat", running: session?.turn != nil,
+                                 provider: session?.provider ?? AgentProvider.selected, model: session?.inferenceSettings.model,
+                                 canOpen: session?.chatGPTURL != nil, left: canMoveLeft, right: canMoveRight,
+                                 split: splitButton.isEnabled, stack: stackButton.isEnabled, mode: displayMode,
+                                 follows: stream.followsLive, selection: stream.hasTextSelection,
+                                 larger: stream.canEnlargeText, smaller: stream.canShrinkText)
+        guard header != displayedHeader else { return }
+        displayedHeader = header
+        let title = ChatTabTitle.display(header.title)
         chatTitle.title = title
-        chatTitle.isRunning = session?.turn != nil
-        chatTitle.modelBrand = ModelBrand(provider: session?.provider ?? AgentProvider.selected)
+        chatTitle.isRunning = header.running
+        chatTitle.modelBrand = ModelBrand(provider: header.provider)
         chatTitle.dragPayload = session.map { ChatTabDrag(sessionID: $0.id, columnID: columnID) }
         let identity = session.map { "\(chatTitle.modelBrand.name) · \($0.inferenceSettings.displayName)" } ?? ""
         chatTitle.toolTip = title + (identity.isEmpty ? "" : "\n" + identity) + "\nDrag beside another chat to move"
@@ -697,6 +769,12 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     func display(_ session: Session?, draft: String = "", attachments: [ChatAttachment] = [], deferTranscript: Bool = false) {
         transcriptDeferred = deferTranscript && session != nil
         keepsParkedTranscript = false
+        if !isViewLoaded && (transcriptDeferred || session == nil) {
+            self.session = session
+            self.attachments = attachments
+            if let composer { composer.string = draft } else { deferredDraft = draft }
+            return
+        }
         loadViewIfNeeded(); self.session?.detach(stream); self.session = session
         prompt.string = draft; prompt.needsDisplay = true
         // Undo history belongs to the previous conversation's draft.
@@ -710,6 +788,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     @discardableResult
     func attachDeferredTranscript() -> Bool {
         guard transcriptDeferred else { return false }
+        loadViewIfNeeded()
         transcriptDeferred = false
         let returning = keepsParkedTranscript
         keepsParkedTranscript = false
@@ -723,7 +802,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
     /// Keep this pane's views while its project is off screen. The chat is
     /// released as if the pane had closed, and reattached when it is next seen.
     func park() {
-        guard let session else { return }
+        guard let session, isViewLoaded else { return }
         if !transcriptDeferred {
             session.detach(stream)
             transcriptDeferred = true; keepsParkedTranscript = true
@@ -731,6 +810,7 @@ final class ChatColumn: NSViewController, NSTextViewDelegate {
         conversation.setWorking(false) { nil }
     }
     func refresh() {
+        guard isViewLoaded else { return }
         sendButton.title = session?.turn == nil ? "Send" : "Steer"
         stopButton.isEnabled = session?.turn != nil
         stopButton.isHidden = InterfaceStyle.isBreathe && session?.turn == nil

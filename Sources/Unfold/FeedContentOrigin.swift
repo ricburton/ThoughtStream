@@ -12,7 +12,7 @@ enum FeedContentOrigin: String, Sendable {
         }
         switch record.kind {
         case "File change": self = .projectChange
-        case "Agent", "Code": self = .generated
+        case "Agent", "Code", "Image": self = .generated
         case "Tool":
             let value = record.text.utf8.count < 262_144 ? NativeJSON.parse(record.text) : nil
             if case .boolean(true) = value?["isError"] { self = .error }

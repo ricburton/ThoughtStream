@@ -22,7 +22,7 @@ final class ProjectPaneWidthTests: XCTestCase {
             canvas.setLayout(controller)
             window.contentView?.layoutSubtreeIfNeeded()
             canvas.fit()
-            let split = try XCTUnwrap(controller.children.first as? NSSplitViewController).splitView
+            let split = try XCTUnwrap(controller.splitView)
             let first = try XCTUnwrap(split.subviews.first)
             let original = vertical ? first.frame.width : first.frame.height
             let originalCanvas = vertical ? canvas.canvasSize.width : canvas.canvasSize.height
@@ -106,10 +106,7 @@ final class ProjectPaneWidthTests: XCTestCase {
         window.contentView?.layoutSubtreeIfNeeded()
         if drag {
             func findSplit(_ controller: NSViewController) -> NSSplitView? {
-                if let controller = controller as? NSSplitViewController,
-                   controller.splitViewItems.allSatisfy({ $0.viewController is PaneLayoutController }) {
-                    return controller.splitView
-                }
+                if let split = (controller as? PaneLayoutController)?.splitView { return split }
                 return controller.children.compactMap(findSplit).first
             }
             let split = try XCTUnwrap(window.contentViewController.flatMap(findSplit))

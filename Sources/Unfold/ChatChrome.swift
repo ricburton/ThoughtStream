@@ -52,6 +52,7 @@ class WorkspaceSurface: NSView {
 /// Clips the entire tab/feed/composer group into one contained pane.
 @MainActor
 final class PaneSurface: WorkspaceSurface {
+    weak var column: ChatColumn?
     static let inset: CGFloat = 4
     static let radius: CGFloat = 16
 

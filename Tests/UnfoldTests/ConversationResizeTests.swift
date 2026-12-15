@@ -84,6 +84,34 @@ final class ConversationResizeTests: XCTestCase {
     }
 
     @MainActor
+    func testEdgeFadeCoversOnlyVisibleLogsAndNeverTakesClicks() throws {
+        let (column, window) = hostedColumn()
+        defer { window.close() }
+        column.setConversationFraction(ConversationSplit.defaultFraction)
+        column.view.layoutSubtreeIfNeeded()
+        let fade = try XCTUnwrap(column.view.subviews.compactMap { $0 as? ConversationEdgeFade }.first)
+        let handle = try XCTUnwrap(column.view.subviews.compactMap { $0 as? ConversationResizeHandle }.first)
+        XCTAssertFalse(fade.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(fade.frame.height, ConversationEdgeFade.height, accuracy: 0.5)
+        XCTAssertEqual(fade.frame.intersection(column.stream.view.frame), fade.frame)
+        XCTAssertFalse(fade.frame.intersects(column.conversation.frame))
+        let point = NSPoint(x: fade.frame.midX, y: fade.frame.midY)
+        if !handle.frame.contains(point) { XCTAssertFalse(column.view.hitTest(point) is ConversationEdgeFade) }
+        XCTAssertNil(fade.hitTest(point))
+
+        column.resizeConversation(toHeight: 5000)
+        column.view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(fade.isHidden)
+        column.resizeConversation(toHeight: 300)
+        column.view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(fade.isHidden)
+        column.setDisplayMode(.justChat)
+        XCTAssertTrue(fade.isHidden)
+        column.setDisplayMode(.showLogs)
+        XCTAssertFalse(fade.isHidden)
+    }
+
+    @MainActor
     func testStoredCollapsedSplitStartsWithLogsHidden() {
         let previous = UserDefaults.standard.object(forKey: ConversationSplit.defaultsKey)
         defer { UserDefaults.standard.set(previous, forKey: ConversationSplit.defaultsKey) }
